@@ -809,9 +809,14 @@ namespace dxvk {
           auto type = D3D11QuadAttribute::Unsupported;
 
           if (!element.SemanticIndex) {
-            if (matches("POSITION") && element.Format == DXGI_FORMAT_R32G32B32_FLOAT)
-              type = D3D11QuadAttribute::Position;
-            else if (matches("TEXCOORD") && element.Format == DXGI_FORMAT_R32G32_FLOAT)
+            if (matches("POSITION")) {
+              if (element.Format == DXGI_FORMAT_R32G32B32_FLOAT
+               || element.Format == DXGI_FORMAT_R32G32B32A32_FLOAT)
+                layout->quadPositionAttribute = attribute;
+
+              if (element.Format == DXGI_FORMAT_R32G32B32_FLOAT)
+                type = D3D11QuadAttribute::Position;
+            } else if (matches("TEXCOORD") && element.Format == DXGI_FORMAT_R32G32_FLOAT)
               type = D3D11QuadAttribute::Texcoord;
             else if (matches("NORMAL") && element.Format == DXGI_FORMAT_R32G32B32_FLOAT)
               type = D3D11QuadAttribute::Normal;

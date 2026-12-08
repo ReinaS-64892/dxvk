@@ -117,6 +117,10 @@ namespace dxvk {
       uint64_t quads = 0;
       uint64_t dynamicQuads = 0;
       uint64_t mappedGeometry = 0;
+      uint64_t defaultQuads = 0;
+      uint64_t positionChecked = 0;
+      uint64_t positionUnknown = 0;
+      uint64_t positionQuads = 0;
       uint64_t profileMismatch = 0;
       uint64_t matrixUnknown = 0;
       uint64_t belowThreshold = 0;
@@ -131,6 +135,7 @@ namespace dxvk {
       Sha1Hash vs;
       Sha1Hash ps;
       bool mapped;
+      bool positionOnly;
     };
 
     std::vector<ReportedQuad> m_reportedPairs;
@@ -145,6 +150,10 @@ namespace dxvk {
     BufferData bufferData(const D3D11Buffer& buffer, uint64_t offset, size_t size) const;
 
     BufferData mappedGeometry(const D3D11Buffer& buffer) const;
+
+    void probePositions(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw);
+
+    void reportQuad(const D3D11ContextState& state, uint32_t slot, bool mapped, bool positionOnly);
 
     static bool readQuad(Quad& quad,
                          BufferData vertices, uint32_t vertexOffset,

@@ -102,3 +102,9 @@ RTX 3060 の初回ログの最終集計は候補114,688件、対象外96,619件�
 `mapped_geometry` は動的マッピングを参照できた候補数、`dynamic_quad` はそのうち形状が一致した件数。比較のため、従来の `unsupported` 集計を描画状態・レイアウト・属性に分けた。形状一致ログには候補の通し番号、VS/PS のダンプ名、VS の定数バッファ範囲も含める。
 
 合成テストは `--probe-dynamic` を指定すると、動的 VB/IB の WRITE_DISCARD、WRITE_NO_OVERWRITE、command list 再生による失効、再マップによる復帰を検証する。診断を有効にしてプロファイルを指定した場合、追加した4 draw のうち `dynamic_quad=3`、`geometry_unknown=1`、全体の置換件数は4件。
+
+RTX 3060 の2回目のログは候補81,920件、動的ジオメトリを読めた6,954件、属性で対象外になった69,669件、形状一致0件。最初のジオメトリ不明の組は VB/IB とも `D3D11_USAGE_DEFAULT`。
+
+診断時の `position_quad` は、UV・法線などの検証を省き、POSITION0 とインデックスだけでローカル XY の単位 Quad と一致した数。float32 の POSITION0 の先頭3成分を読み、他の属性が別ストリームにある場合にも判定する。 `position_checked` と `position_unknown` は位置の判定を試せた数とバッファ内容が不明だった数。診断用に64 KiB 以下の DEFAULT VB/IB の初期データと CPU 更新を保持する。GPU 書き込みが可能なバッファは除外する。DEFAULT ジオメトリと POSITION0 のみの一致は置換に使わない。
+
+合成テストの `--probe-position` は DEFAULT バッファの初期データと UpdateSubresource、別ストリームを使ったレイアウトを含む。診断とプロファイルが有効な場合の期待値は `position_quad=14`、`default_quad=1`、`replaced=4`。

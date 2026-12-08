@@ -5867,7 +5867,7 @@ namespace dxvk {
           uint64_t offset = pDstBox ? pDstBox->left : 0u;
           uint64_t end = pDstBox ? pDstBox->right : bufferSize;
 
-          if (DstSubresource || bufferResource->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER)
+          if (DstSubresource || bufferResource->Desc()->Usage == D3D11_USAGE_IMMUTABLE)
             bufferResource->InvalidateQuadData();
           else if (offset < end && end <= bufferSize)
             subdivision->updateBuffer(*bufferResource, offset, end - offset, pSrcData, CopyFlags & D3D11_COPY_DISCARD);

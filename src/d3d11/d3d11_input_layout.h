@@ -38,6 +38,7 @@ namespace dxvk {
       return m_inputs[Index];
     }
 
+    uint32_t quadPositionAttribute = MaxNumVertexAttributes;
     Sha1Hash quadSignature = Sha1Digest();
     std::array<D3D11QuadAttribute, MaxNumVertexAttributes> quadAttributes = { };
 

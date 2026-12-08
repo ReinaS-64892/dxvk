@@ -74,7 +74,8 @@ struct Vertex {
 };
 
 int main(int argc, char** argv) {
-  bool probeDynamic = argc == 2 && !std::strcmp(argv[1], "--probe-dynamic");
+  bool probePosition = argc == 2 && !std::strcmp(argv[1], "--probe-position");
+  bool probeDynamic = probePosition || (argc == 2 && !std::strcmp(argv[1], "--probe-dynamic"));
   auto vsBytecode = compile(VertexShader, "vs_5_0");
   auto psBytecode = compile(PixelShader, "ps_5_0");
 
@@ -144,7 +145,7 @@ int main(int argc, char** argv) {
   ctx1->VSSetConstantBuffers1(2, 1, cb.GetAddressOf(), &firstConstant, &constantCount);
 
   constexpr UINT TileSize = 64;
-  const UINT tileCount = probeDynamic ? 15 : 11;
+  const UINT tileCount = 11 + (probeDynamic ? 4 : 0) + (probePosition ? 2 : 0);
   D3D11_TEXTURE2D_DESC textureDesc = { TileSize * tileCount, TileSize, 1, 1,
     DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET };
   ComPtr<ID3D11Texture2D> target, staging;
@@ -243,6 +244,31 @@ int main(int argc, char** argv) {
     draw();
 
     writeDiscard();
+    draw();
+  }
+
+  if (probePosition) {
+    D3D11_BUFFER_DESC vbDesc = { sizeof(vertices), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER };
+    D3D11_BUFFER_DESC ibDesc = { sizeof(indices32), D3D11_USAGE_DEFAULT, D3D11_BIND_INDEX_BUFFER };
+    D3D11_SUBRESOURCE_DATA initial = { vertices };
+    ComPtr<ID3D11Buffer> defaultVb, defaultIb;
+    check(device->CreateBuffer(&vbDesc, &initial, &defaultVb), "CreateBuffer default vertices");
+    check(device->CreateBuffer(&ibDesc, nullptr, &defaultIb), "CreateBuffer default indices");
+    ctx->UpdateSubresource(defaultIb.Get(), 0, nullptr, indices32, 0, 0);
+
+    ctx->IASetVertexBuffers(1, 1, defaultVb.GetAddressOf(), &stride, &vertexOffset);
+    ctx->IASetIndexBuffer(defaultIb.Get(), DXGI_FORMAT_R32_UINT, sizeof(uint32_t));
+    draw();
+
+    // Keep the same shader but bind TEXCOORD from another vertex slot.
+    D3D11_INPUT_ELEMENT_DESC splitElements[] = { elements[0], elements[1] };
+    splitElements[1].InputSlot = 2;
+    splitElements[1].AlignedByteOffset = 3 * sizeof(float);
+    ComPtr<ID3D11InputLayout> split;
+    check(device->CreateInputLayout(splitElements, 2,
+      vsBytecode->GetBufferPointer(), vsBytecode->GetBufferSize(), &split), "CreateInputLayout split");
+    ctx->IASetInputLayout(split.Get());
+    ctx->IASetVertexBuffers(2, 1, defaultVb.GetAddressOf(), &stride, &vertexOffset);
     draw();
   }
 
