@@ -109,6 +109,8 @@ namespace dxvk {
     uint32_t quadSubdivisionCellSize = 0;
     uint32_t quadSubdivisionMaxSubdivisions = 0;
     bool quadSubdivisionDiagnostics = false;
+    bool quadSubdivisionAnalyze = false;
+    std::string quadSubdivisionAnalysisPath;
     std::string quadSubdivisionProfiles;
     std::string quadSubdivisionHide;
     std::string quadSubdivisionCapture;

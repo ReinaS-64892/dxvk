@@ -22,6 +22,7 @@
 namespace dxvk {
   
   class D3D11Device;
+  struct D3D11QuadShaderCode;
 
   constexpr uint32_t D3D11ShaderTypeCount = 6u;
 
@@ -251,6 +252,7 @@ namespace dxvk {
     
     Sha1Hash quadDigest = Sha1Digest();
     Sha1Hash quadSignature = Sha1Digest();
+    std::shared_ptr<const D3D11QuadShaderCode> quadAnalysisCode;
 
     const D3D11CommonShader* GetCommonShader() const {
       return &m_shader;

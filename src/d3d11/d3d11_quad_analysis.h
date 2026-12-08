@@ -1,0 +1,88 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <deque>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "../util/sha1/sha1_util.h"
+#include "../util/thread.h"
+
+namespace dxvk {
+
+  struct D3D11QuadShaderCode {
+    D3D11QuadShaderCode(const std::shared_ptr<std::atomic<size_t>>& budget,
+                        const uint8_t* bytes, size_t size);
+    ~D3D11QuadShaderCode();
+
+    std::shared_ptr<std::atomic<size_t>> budget;
+    std::vector<uint8_t> bytes;
+  };
+
+  class D3D11QuadAnalysis {
+
+  public:
+
+    using Code = std::shared_ptr<const D3D11QuadShaderCode>;
+    using Pair = std::array<Sha1Hash, 2>;
+    using Constants = std::array<std::vector<float>, 14>;
+    static constexpr size_t MaxConstants = 1024; // Bytes per binding and sample.
+
+    struct Candidate {
+      Pair shaders;
+      std::array<Code, 2> code;
+      std::chrono::steady_clock::time_point nextSample = { };
+      std::atomic<bool> complete = { false };
+      bool reported = false;
+    };
+
+    explicit D3D11QuadAnalysis(std::string path);
+    ~D3D11QuadAnalysis();
+
+    Code retainCode(const void* bytecode, size_t size);
+
+    // Callers on the immediate context are serialized. No worker lock is
+    // required to look up candidates or decide when to collect a sample.
+    std::shared_ptr<Candidate> beginSample(const Pair& shaders, const Code& vs, const Code& ps);
+    void submit(std::shared_ptr<Candidate> candidate, Constants constants);
+
+  private:
+
+    struct Job {
+      std::shared_ptr<Candidate> candidate;
+      Constants constants;
+    };
+
+    struct VertexResult {
+      Sha1Hash hash;
+      uint32_t slot = ~0u;
+      uint32_t firstRegister = 0;
+      bool affine = false;
+    };
+
+    std::string m_path;
+    std::shared_ptr<std::atomic<size_t>> m_budget = std::make_shared<std::atomic<size_t>>(0u);
+    std::vector<std::shared_ptr<Candidate>> m_candidates;
+    std::chrono::steady_clock::time_point m_nextSample = { };
+    std::vector<VertexResult> m_vertexResults;
+    std::vector<std::string> m_profiles;
+    std::atomic<uint64_t> m_unretainedShaders = { 0u };
+    uint64_t m_droppedSamples = 0;
+    uint64_t m_checkedSamples = 0;
+
+    dxvk::mutex m_mutex;
+    dxvk::condition_variable m_ready;
+    std::deque<Job> m_jobs;
+    bool m_stopping = false;
+    dxvk::thread m_worker;
+
+    void run();
+    void analyze(const Job& job);
+    void saveProfiles() const;
+
+  };
+
+}

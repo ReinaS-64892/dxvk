@@ -13,6 +13,8 @@
 
 namespace dxvk {
 
+  class D3D11QuadAnalysis;
+  struct D3D11QuadShaderCode;
   class D3D11Buffer;
   class D3D11Device;
   struct D3D11Options;
@@ -47,7 +49,7 @@ namespace dxvk {
     ~D3D11QuadSubdivision();
 
     bool enabled() const {
-      return (m_subdivisions || m_cellSize) && (m_diagnostics || !m_profiles.empty());
+      return m_analysis || ((m_subdivisions || m_cellSize) && (m_diagnostics || !m_profiles.empty()));
     }
 
     void updateBuffer(D3D11Buffer& buffer, size_t offset, size_t size,
@@ -58,7 +60,7 @@ namespace dxvk {
     }
 
     bool observesMappedBuffers() const {
-      return m_diagnostics || m_mappedProfiles;
+      return m_diagnostics || m_mappedProfiles || m_analysis;
     }
 
     void onMap(D3D11Buffer& buffer, D3D11_MAP type);
@@ -66,6 +68,8 @@ namespace dxvk {
 
     void captureShader(VkShaderStageFlagBits stage, const Sha1Hash& digest,
                        const void* bytecode, size_t size);
+
+    std::shared_ptr<const D3D11QuadShaderCode> retainAnalysisCode(const void* bytecode, size_t size);
 
     void releaseSnapshot(size_t bytes) {
       m_snapshotBytes.fetch_sub(bytes, std::memory_order_relaxed);
@@ -160,6 +164,7 @@ namespace dxvk {
     uint32_t m_captureDevice = 0;
     uint64_t m_captureSamples = 0;
     std::vector<Profile> m_profiles;
+    std::unique_ptr<D3D11QuadAnalysis> m_analysis;
     struct ReportedQuad {
       Sha1Hash vs;
       Sha1Hash ps;
@@ -181,6 +186,7 @@ namespace dxvk {
     BufferData mappedBufferData(const D3D11Buffer& buffer) const;
 
     void captureConstants(const D3D11ContextState& state);
+    void analyzeConstants(const D3D11ContextState& state);
     bool writeCapture(const std::string& filename, const void* data, size_t bytes) const;
 
     bool probePositions(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw);

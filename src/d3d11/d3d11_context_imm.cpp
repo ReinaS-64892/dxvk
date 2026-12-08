@@ -341,7 +341,7 @@ namespace dxvk {
     auto* subdivision = m_parent->GetQuadSubdivision();
     bool trackMappings = subdivision && subdivision->observesMappedBuffers();
 
-    // Mapped-buffer profiles and diagnostics need to see buffer unmaps. Otherwise avoid
+    // Quad analysis, diagnostics and mapped profiles need to see buffer unmaps. Otherwise avoid
     // a resource type query when no images are currently mapped.
     if (unlikely(pResource && (m_mappedImageCount > 0 || trackMappings))) {
       D3D11_RESOURCE_DIMENSION resourceDim = D3D11_RESOURCE_DIMENSION_UNKNOWN;

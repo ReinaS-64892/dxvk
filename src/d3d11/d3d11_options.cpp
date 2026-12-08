@@ -70,6 +70,11 @@ namespace dxvk {
       Logger::warn("D3D11: quadSubdivision expects 0, 32, 128, 10m or 1m");
     }
 
+    this->quadSubdivisionAnalyze = config.getOption<bool>("d3d11.quadSubdivisionAnalyze", false);
+
+    if (this->quadSubdivisionAnalyze)
+      this->quadSubdivisionAnalysisPath = env::getEnvVar("DXVK_QUAD_ANALYSIS_PATH");
+
     // Clamp LOD bias so that people don't abuse this in unintended ways
     this->samplerLodBias = dxvk::fclamp(this->samplerLodBias, -2.0f, 1.0f);
 

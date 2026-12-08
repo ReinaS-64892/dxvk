@@ -8,6 +8,7 @@
 
 #include "d3d11_context_state.h"
 #include "d3d11_device.h"
+#include "d3d11_quad_analysis.h"
 #include "d3d11_quad_subdivision.h"
 
 namespace dxvk {
@@ -161,6 +162,17 @@ namespace dxvk {
       }
     }
 
+    if (options.quadSubdivisionAnalyze) {
+      try {
+        m_analysis = std::make_unique<D3D11QuadAnalysis>(options.quadSubdivisionAnalysisPath);
+        Logger::info("D3D11 quad analysis: background diagnostics enabled");
+      } catch (const std::exception& e) {
+        Logger::warn(str::format("D3D11 quad analysis: could not start worker: ", e.what()));
+      } catch (const DxvkError& e) {
+        Logger::warn(str::format("D3D11 quad analysis: could not start worker: ", e.message()));
+      }
+    }
+
     if (m_cellSize && m_diagnostics)
       Logger::info(str::format("D3D11 quad subdivision: adaptive cell size ", m_cellSize,
         " m, subdivision limit ", m_maxSubdivisions, ", mesh budget ", m_meshBudget >> 20, " MiB"));
@@ -199,11 +211,11 @@ namespace dxvk {
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
     constexpr UINT ReadOnlyFlags = GeometryFlags | D3D11_BIND_SHADER_RESOURCE;
     bool immutable = desc.Usage == D3D11_USAGE_IMMUTABLE && !(desc.BindFlags & ~GeometryFlags);
-    bool trackedDefault = (m_diagnostics || m_mappedProfiles) && desc.Usage == D3D11_USAGE_DEFAULT
+    bool trackedDefault = (m_diagnostics || m_mappedProfiles || m_analysis) && desc.Usage == D3D11_USAGE_DEFAULT
       && desc.ByteWidth <= MaxDefaultGeometryBufferBytes && !(desc.BindFlags & ~ReadOnlyFlags);
     bool geometry = (immutable || trackedDefault) && (desc.BindFlags & GeometryFlags);
 
-    if ((constant ? (m_profiles.empty() && !m_capturePair) : !geometry) || desc.MiscFlags
+    if ((constant ? (m_profiles.empty() && !m_capturePair && !m_analysis) : !geometry) || desc.MiscFlags
      || buffer.m_quadDataExternal.load(std::memory_order_relaxed)) {
       buffer.InvalidateQuadData();
       return;
@@ -255,7 +267,7 @@ namespace dxvk {
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
 
     bool geometry = m_diagnostics && (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
-    bool constant = (m_capturePair || m_mappedProfiles) && desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER;
+    bool constant = (m_capturePair || m_mappedProfiles || m_analysis) && desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER;
 
     if (desc.Usage == D3D11_USAGE_DYNAMIC && !desc.MiscFlags && (geometry || constant)
      && (type == D3D11_MAP_WRITE_DISCARD || (type == D3D11_MAP_WRITE_NO_OVERWRITE && previouslyMapped)))
@@ -552,6 +564,12 @@ namespace dxvk {
   }
 
 
+  std::shared_ptr<const D3D11QuadShaderCode> D3D11QuadSubdivision::retainAnalysisCode(
+          const void* bytecode, size_t size) {
+    return m_analysis ? m_analysis->retainCode(bytecode, size) : nullptr;
+  }
+
+
   void D3D11QuadSubdivision::captureShader(
           VkShaderStageFlagBits stage, const Sha1Hash& digest, const void* bytecode, size_t size) {
     uint32_t index = stage == VK_SHADER_STAGE_VERTEX_BIT ? 0u : 1u;
@@ -611,6 +629,50 @@ namespace dxvk {
       if (writeCapture(filename, data.data, data.size))
         Logger::info(str::format("D3D11 quad subdivision: wrote ", filename, " for candidate ", m_counts.candidates,
           ", sample ", sample, ", first constant ", cb.constantOffset, ", bytes ", data.size, ", mapped ", mapped));
+    }
+  }
+
+
+  void D3D11QuadSubdivision::analyzeConstants(const D3D11ContextState& state) {
+    if (!m_analysis)
+      return;
+
+    try {
+      auto candidate = m_analysis->beginSample({ state.vs->quadDigest, state.ps->quadDigest },
+        state.vs->quadAnalysisCode, state.ps->quadAnalysisCode);
+
+      if (!candidate)
+        return;
+
+      D3D11QuadAnalysis::Constants constants;
+      const auto& bindings = state.cbv[D3D11ShaderType::eVertex];
+
+      for (uint32_t slot = 0; slot < bindings.maxCount; slot++) {
+        const auto& cb = bindings.buffers[slot];
+
+        if (!cb.buffer || !cb.constantBound || cb.buffer->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER)
+          continue;
+
+        uint64_t offset = uint64_t(cb.constantOffset) * 16u;
+        size_t size = std::min(D3D11QuadAnalysis::MaxConstants, size_t(cb.constantBound) * 16u);
+        auto data = bufferData(*cb.buffer.ptr(), offset, size);
+
+        if (!data.data) {
+          auto mapped = mappedBufferData(*cb.buffer.ptr());
+
+          if (mapped.data && mapped.contains(offset, size))
+            data = { mapped.data + offset, size };
+        }
+
+        if (data.data) {
+          constants[slot].resize(size / sizeof(float));
+          std::memcpy(constants[slot].data(), data.data, size);
+        }
+      }
+
+      m_analysis->submit(std::move(candidate), std::move(constants));
+    } catch (const std::bad_alloc&) {
+      // A failed diagnostic allocation must leave the application's draw intact.
     }
   }
 
@@ -763,7 +825,7 @@ namespace dxvk {
       return p.vs == vs && p.ps == ps;
     });
 
-    if (profile == m_profiles.end() && !m_diagnostics)
+    if (profile == m_profiles.end() && !m_diagnostics && !m_analysis)
       return { };
 
     auto binding = layout->GetInput(layout->GetAttributeCount()).binding();
@@ -840,6 +902,8 @@ namespace dxvk {
       count(&Counters::dynamicQuads);
       return { };
     }
+
+    analyzeConstants(state);
 
     if (vb.buffer->Desc()->Usage != D3D11_USAGE_IMMUTABLE
      || ib.buffer->Desc()->Usage != D3D11_USAGE_IMMUTABLE) {
