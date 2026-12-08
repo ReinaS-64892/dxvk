@@ -124,3 +124,11 @@ GE-Proton-QS には、ツクヨミを表示した回の後半で初出だった4
 `d3d11.quadSubdivisionCapture` に `VS_SHA1,PS_SHA1` を指定し、`DXVK_QUAD_CAPTURE_PATH` を既存ディレクトリに設定する。この組の DXBC をシェーダー生成時に保存する。位置が一致する draw から、VS に結合した CB の有効範囲を1秒に最大1回採取し、デバイスごとに16枠を順に上書きする。各 CB は最大16 KiB。ファイル名とスロット、firstConstant、サイズはログに記録する。書き込み範囲を保証できない動的バッファの内容は、行列を調べるための診断サンプルとして使用する。
 
 同梱の `qs-capture-tsukuyomi.conf` は非表示を解除した状態で、この組だけを採取する。合成テストの `--probe-capture` では既知の動的 CB を b2 に結合し、`firstConstant=16` から始まる256バイトと元 DXBC を確認できる。
+
+## ツクヨミの置換プロファイル
+
+取得した VS の命令列は `b2[0..3]` の4列でローカル位置をワールド位置に変換し、続けて `b3[17..20]` でクリップ座標に変換する。`b2[0..3]` は16サンプルですべて同じで、面内2軸は約1,500倍。`b3` の当該範囲は10通りに変化した。VS の法線・接線の正規化は、元 Quad で一定の属性にだけ適用される。PS で使う可変入力の補間は linear で、確認した命令列に UAV や PrimitiveID の使用はない。
+
+この組には既存の VS/PS SHA-1 と `2,0,columns,mapped` を登録する。末尾の `mapped` を指定した組では、内容が確認できた小さな DEFAULT VB/IB と、CPU がマップしてアンマップした動的 CB の現在の割当てを使える。動的 CB から読むのはシェーダーが参照することを確認した結合範囲内の64バイトだけ。GPU copy、未対応の Map、外部公開、deferred command list の再生などで既知の状態を失った候補は元の draw を発行する。動的 VB/IB は引き続き診断に使う。
+
+同梱の `qs-tsukuyomi-32.conf` と `qs-tsukuyomi-128.conf` は、この組に対して分割を行う。既存の `qs-diagnostics.conf` は比較基準として使える。`--probe-runtime-mapping` の合成テストでは、`mapped` の有無で動的 CB と DEFAULT ジオメトリの2 draw の置換が切り替わる。

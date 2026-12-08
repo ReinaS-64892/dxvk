@@ -56,8 +56,8 @@ namespace dxvk {
       m_bufferEpoch.fetch_add(1, std::memory_order_relaxed);
     }
 
-    bool observesMappedGeometry() const {
-      return m_diagnostics;
+    bool observesMappedBuffers() const {
+      return m_diagnostics || m_mappedProfiles;
     }
 
     void onMap(D3D11Buffer& buffer, D3D11_MAP type);
@@ -81,6 +81,7 @@ namespace dxvk {
       uint32_t slot = 0;
       uint32_t byteOffset = 0;
       bool columnStorage = false;
+      bool mappedBuffers = false;
     };
 
     struct BufferData {
@@ -144,6 +145,7 @@ namespace dxvk {
     uint32_t m_subdivisions;
     bool m_diagnostics;
     bool m_hideAll = false;
+    bool m_mappedProfiles = false;
     std::vector<std::array<Sha1Hash, 2>> m_hiddenPairs;
     std::optional<std::array<Sha1Hash, 2>> m_capturePair;
     std::string m_capturePath;

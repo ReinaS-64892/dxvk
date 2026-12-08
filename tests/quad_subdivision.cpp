@@ -74,9 +74,10 @@ struct Vertex {
 };
 
 int main(int argc, char** argv) {
-  bool probeCapture = argc == 2 && !std::strcmp(argv[1], "--probe-capture");
+  bool probeRuntime = argc == 2 && !std::strcmp(argv[1], "--probe-runtime-mapping");
+  bool probeCapture = probeRuntime || (argc == 2 && !std::strcmp(argv[1], "--probe-capture"));
   bool expectHidden = argc == 2 && !std::strcmp(argv[1], "--expect-hidden");
-  bool probePosition = expectHidden || (argc == 2 && !std::strcmp(argv[1], "--probe-position"));
+  bool probePosition = expectHidden || probeRuntime || (argc == 2 && !std::strcmp(argv[1], "--probe-position"));
   bool probeDynamic = probePosition || (argc == 2 && !std::strcmp(argv[1], "--probe-dynamic"));
   auto vsBytecode = compile(VertexShader, "vs_5_0");
   auto psBytecode = compile(PixelShader, "ps_5_0");
@@ -147,7 +148,7 @@ int main(int argc, char** argv) {
   ctx1->VSSetConstantBuffers1(2, 1, cb.GetAddressOf(), &firstConstant, &constantCount);
 
   constexpr UINT TileSize = 64;
-  const UINT tileCount = 11 + (probeDynamic ? 4 : 0) + (probePosition ? 2 : 0);
+  const UINT tileCount = 11 + (probeDynamic ? 4 : 0) + (probePosition ? 2 : 0) + (probeRuntime ? 1 : 0);
   D3D11_TEXTURE2D_DESC textureDesc = { TileSize * tileCount, TileSize, 1, 1,
     DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET };
   ComPtr<ID3D11Texture2D> target, staging;
@@ -191,7 +192,7 @@ int main(int argc, char** argv) {
     ComPtr<ID3D11Buffer> dynamicCb;
     check(device->CreateBuffer(&dynamicDesc, nullptr, &dynamicCb), "CreateBuffer dynamic constants");
 
-    matrix[0] = 99.9f;
+    matrix[0] = probeRuntime ? 100.0f : 99.9f;
     matrix[5] = 80.0f;
     D3D11_MAPPED_SUBRESOURCE map;
     check(ctx->Map(dynamicCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map), "Map dynamic constants");
@@ -199,6 +200,16 @@ int main(int argc, char** argv) {
     ctx->Unmap(dynamicCb.Get(), 0);
     ctx1->VSSetConstantBuffers1(2, 1, dynamicCb.GetAddressOf(), &firstConstant, &constantCount);
     draw();
+
+    if (probeRuntime) {
+      ComPtr<ID3D11DeviceContext> deferred;
+      ComPtr<ID3D11CommandList> commands;
+      check(device->CreateDeferredContext(0, &deferred), "CreateDeferredContext for mapped constants");
+      check(deferred->FinishCommandList(FALSE, &commands), "FinishCommandList for mapped constants");
+      ctx->ExecuteCommandList(commands.Get(), TRUE);
+      draw();
+    }
+
     ctx1->VSSetConstantBuffers1(2, 1, cb.GetAddressOf(), &firstConstant, &constantCount);
   } else {
     scale(99.9f, 80.0f); draw();
@@ -276,6 +287,9 @@ int main(int argc, char** argv) {
     check(device->CreateBuffer(&vbDesc, &initial, &defaultVb), "CreateBuffer default vertices");
     check(device->CreateBuffer(&ibDesc, nullptr, &defaultIb), "CreateBuffer default indices");
     ctx->UpdateSubresource(defaultIb.Get(), 0, nullptr, indices32, 0, 0);
+
+    if (probeRuntime)
+      scale(80.0f, 100.0f);
 
     ctx->IASetVertexBuffers(1, 1, defaultVb.GetAddressOf(), &stride, &vertexOffset);
     ctx->IASetIndexBuffer(defaultIb.Get(), DXGI_FORMAT_R32_UINT, sizeof(uint32_t));

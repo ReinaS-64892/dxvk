@@ -339,16 +339,16 @@ namespace dxvk {
           ID3D11Resource*             pResource,
           UINT                        Subresource) {
     auto* subdivision = m_parent->GetQuadSubdivision();
-    bool inspectGeometry = subdivision && subdivision->observesMappedGeometry();
+    bool trackMappings = subdivision && subdivision->observesMappedBuffers();
 
-    // Diagnostics need to see successful buffer unmaps. Otherwise avoid
+    // Mapped-buffer profiles and diagnostics need to see buffer unmaps. Otherwise avoid
     // a resource type query when no images are currently mapped.
-    if (unlikely(pResource && (m_mappedImageCount > 0 || inspectGeometry))) {
+    if (unlikely(pResource && (m_mappedImageCount > 0 || trackMappings))) {
       D3D11_RESOURCE_DIMENSION resourceDim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
       pResource->GetType(&resourceDim);
 
       if (resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER) {
-        if (inspectGeometry) {
+        if (trackMappings) {
           D3D10DeviceLock lock = LockContext();
           subdivision->onUnmap(*static_cast<D3D11Buffer*>(pResource));
         }

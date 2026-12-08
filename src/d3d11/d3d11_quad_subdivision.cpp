@@ -85,17 +85,18 @@ namespace dxvk {
       auto entry = profiles.substr(0, end);
       profiles = end == entry.npos ? std::string_view() : profiles.substr(end + 1);
 
-      std::array<std::string_view, 5> fields;
+      std::array<std::string_view, 6> fields;
 
-      for (auto& field : fields) {
+      for (size_t i = 0; i + 1 < fields.size(); i++) {
         auto delimiter = entry.find(',');
-        field = entry.substr(0, delimiter);
+        fields[i] = entry.substr(0, delimiter);
         entry = delimiter == entry.npos ? std::string_view() : entry.substr(delimiter + 1);
       }
 
+      fields.back() = entry;
       Profile profile;
 
-      if (!entry.empty() || fields.back().empty()
+      if ((!fields[5].empty() && fields[5] != "mapped")
        || !parseDigest(fields[0], profile.vs) || !parseDigest(fields[1], profile.ps)
        || !parseUint(fields[2], profile.slot) || profile.slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
        || !parseUint(fields[3], profile.byteOffset) || profile.byteOffset % 16u
@@ -111,8 +112,12 @@ namespace dxvk {
       }
 
       profile.columnStorage = fields[4] == "columns";
+      profile.mappedBuffers = fields[5] == "mapped";
       m_profiles.push_back(profile);
     }
+
+    m_mappedProfiles = std::any_of(m_profiles.begin(), m_profiles.end(),
+      [] (const Profile& p) { return p.mappedBuffers; });
 
     std::string_view hidden = options.quadSubdivisionHide;
     m_hideAll = hidden == "all";
@@ -183,9 +188,9 @@ namespace dxvk {
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
     constexpr UINT ReadOnlyFlags = GeometryFlags | D3D11_BIND_SHADER_RESOURCE;
     bool immutable = desc.Usage == D3D11_USAGE_IMMUTABLE && !(desc.BindFlags & ~GeometryFlags);
-    bool diagnosticDefault = m_diagnostics && desc.Usage == D3D11_USAGE_DEFAULT
+    bool trackedDefault = (m_diagnostics || m_mappedProfiles) && desc.Usage == D3D11_USAGE_DEFAULT
       && desc.ByteWidth <= MaxDefaultGeometryBufferBytes && !(desc.BindFlags & ~ReadOnlyFlags);
-    bool geometry = (immutable || diagnosticDefault) && (desc.BindFlags & GeometryFlags);
+    bool geometry = (immutable || trackedDefault) && (desc.BindFlags & GeometryFlags);
 
     if ((constant ? (m_profiles.empty() && !m_capturePair) : !geometry) || desc.MiscFlags
      || buffer.m_quadDataExternal.load(std::memory_order_relaxed)) {
@@ -238,11 +243,10 @@ namespace dxvk {
     const auto& desc = *buffer.Desc();
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
 
-    bool geometry = (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
-    bool constant = m_capturePair && desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER;
+    bool geometry = m_diagnostics && (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
+    bool constant = (m_capturePair || m_mappedProfiles) && desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER;
 
-    if (m_diagnostics && desc.Usage == D3D11_USAGE_DYNAMIC && !desc.MiscFlags
-     && (geometry || constant)
+    if (desc.Usage == D3D11_USAGE_DYNAMIC && !desc.MiscFlags && (geometry || constant)
      && (type == D3D11_MAP_WRITE_DISCARD || (type == D3D11_MAP_WRITE_NO_OVERWRITE && previouslyMapped)))
       buffer.m_quadPendingMapEpoch = epoch;
   }
@@ -255,13 +259,14 @@ namespace dxvk {
 
 
   D3D11QuadSubdivision::BufferData D3D11QuadSubdivision::mappedBufferData(const D3D11Buffer& buffer) const {
-    if (!m_diagnostics || buffer.m_quadMappedEpoch != m_bufferEpoch.load(std::memory_order_relaxed)
+    if (buffer.m_quadMappedEpoch != m_bufferEpoch.load(std::memory_order_relaxed)
      || buffer.m_quadDataExternal.load(std::memory_order_relaxed))
       return { };
 
     // This host mapping belongs to the application's current buffer slice.
-    // The caller limits reads to input attributes or the diagnostic CB range.
-    // The app may leave bytes unwritten after a discard, so use this for diagnostics only.
+    // The application defines the bytes consumed by its shaders before drawing.
+    // Replacement profiles read only the validated matrix range. Other reads
+    // from mapped resources are for diagnostics.
     return { static_cast<const uint8_t*>(buffer.GetMapPtr()), buffer.Desc()->ByteWidth };
   }
 
@@ -812,7 +817,9 @@ namespace dxvk {
     if (vb.buffer->Desc()->Usage != D3D11_USAGE_IMMUTABLE
      || ib.buffer->Desc()->Usage != D3D11_USAGE_IMMUTABLE) {
       count(&Counters::defaultQuads);
-      return { };
+
+      if (profile == m_profiles.end() || !profile->mappedBuffers)
+        return { };
     }
 
     if (profile == m_profiles.end()) {
@@ -825,9 +832,26 @@ namespace dxvk {
     uint64_t cbBytes = uint64_t(cbv.constantBound) * 16u;
     uint64_t offset = cbBase + profile->byteOffset;
     float matrix[16];
-    auto bytes = cbv.buffer ? bufferData(*cbv.buffer.ptr(), offset, sizeof(matrix)) : BufferData();
 
-    if (profile->byteOffset + sizeof(matrix) > cbBytes || !bytes.data) {
+    if (!cbv.buffer || cbv.buffer->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER
+     || profile->byteOffset + sizeof(matrix) > cbBytes) {
+      count(&Counters::matrixUnknown);
+      return { };
+    }
+
+    auto bytes = bufferData(*cbv.buffer.ptr(), offset, sizeof(matrix));
+    bool mappedMatrix = false;
+
+    if (!bytes.data && profile->mappedBuffers) {
+      auto buffer = mappedBufferData(*cbv.buffer.ptr());
+
+      if (buffer.data && buffer.contains(offset, sizeof(matrix))) {
+        bytes = { buffer.data + offset, sizeof(matrix) };
+        mappedMatrix = true;
+      }
+    }
+
+    if (!bytes.data) {
       count(&Counters::matrixUnknown);
       return { };
     }
@@ -851,7 +875,8 @@ namespace dxvk {
       if (m_diagnostics && !m_counts.replaced)
         Logger::info(str::format("D3D11 quad subdivision: first replacement, VS ", vs.toString(),
           ", PS ", ps.toString(), ", b", profile->slot, ", binding bytes [", cbBase, ", ", cbBase + cbBytes,
-          "), matrix byte offset ", offset, ", scale ", scale, ", subdivisions ", m_subdivisions));
+          "), matrix byte offset ", offset, ", scale ", scale, ", subdivisions ", m_subdivisions,
+          ", mapped matrix ", mappedMatrix));
 
       count(&Counters::replaced);
       mesh.slot = binding.binding;
