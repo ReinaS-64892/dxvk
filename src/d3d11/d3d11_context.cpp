@@ -3597,7 +3597,12 @@ namespace dxvk {
 
     if constexpr (!IsDeferred) {
       if (auto* subdivision = m_parent->GetQuadSubdivision()) {
-        auto mesh = subdivision->prepareDraw(*m_parent, m_state, draw, m_quadStatisticsQueries != 0u);
+        auto result = subdivision->prepareDraw(*m_parent, m_state, draw, m_quadStatisticsQueries != 0u);
+
+        if (result.hidden)
+          return;
+
+        auto& mesh = result.mesh;
 
         if (mesh.indexCount) {
           const auto& vb = m_state.ia.vertexBuffers[mesh.slot];

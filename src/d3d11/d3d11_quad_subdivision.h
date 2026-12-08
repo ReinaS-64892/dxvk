@@ -33,6 +33,11 @@ namespace dxvk {
       uint32_t slot = 0;
     };
 
+    struct DrawResult {
+      Mesh mesh;
+      bool hidden = false;
+    };
+
     D3D11QuadSubdivision(const D3D11Options& options);
     ~D3D11QuadSubdivision();
 
@@ -58,8 +63,8 @@ namespace dxvk {
       m_snapshotBytes.fetch_sub(bytes, std::memory_order_relaxed);
     }
 
-    Mesh prepareDraw(D3D11Device& device, const D3D11ContextState& state,
-                     const VkDrawIndexedIndirectCommand& draw, bool statisticsActive);
+    DrawResult prepareDraw(D3D11Device& device, const D3D11ContextState& state,
+                           const VkDrawIndexedIndirectCommand& draw, bool statisticsActive);
 
   private:
 
@@ -126,10 +131,13 @@ namespace dxvk {
       uint64_t belowThreshold = 0;
       uint64_t meshUnavailable = 0;
       uint64_t replaced = 0;
+      uint64_t hidden = 0;
     };
 
     uint32_t m_subdivisions;
     bool m_diagnostics;
+    bool m_hideAll = false;
+    std::vector<std::array<Sha1Hash, 2>> m_hiddenPairs;
     std::vector<Profile> m_profiles;
     struct ReportedQuad {
       Sha1Hash vs;
@@ -151,9 +159,10 @@ namespace dxvk {
 
     BufferData mappedGeometry(const D3D11Buffer& buffer) const;
 
-    void probePositions(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw);
+    bool probePositions(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw);
 
-    void reportQuad(const D3D11ContextState& state, uint32_t slot, bool mapped, bool positionOnly);
+    void reportQuad(const D3D11ContextState& state, uint32_t slot,
+                    bool mapped, bool positionOnly, bool hidden = false);
 
     static bool readQuad(Quad& quad,
                          BufferData vertices, uint32_t vertexOffset,

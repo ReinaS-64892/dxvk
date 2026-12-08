@@ -108,3 +108,11 @@ RTX 3060 の2回目のログは候補81,920件、動的ジオメトリを読め�
 診断時の `position_quad` は、UV・法線などの検証を省き、POSITION0 とインデックスだけでローカル XY の単位 Quad と一致した数。float32 の POSITION0 の先頭3成分を読み、他の属性が別ストリームにある場合にも判定する。 `position_checked` と `position_unknown` は位置の判定を試せた数とバッファ内容が不明だった数。診断用に64 KiB 以下の DEFAULT VB/IB の初期データと CPU 更新を保持する。GPU 書き込みが可能なバッファは除外する。DEFAULT ジオメトリと POSITION0 のみの一致は置換に使わない。
 
 合成テストの `--probe-position` は DEFAULT バッファの初期データと UpdateSubresource、別ストリームを使ったレイアウトを含む。診断とプロファイルが有効な場合の期待値は `position_quad=14`、`default_quad=1`、`replaced=4`。
+
+## 対象面を非表示にする診断
+
+`quadSubdivisionDiagnostics = True` と `quadSubdivision = 32` を有効にした上で、`d3d11.quadSubdivisionHide` に `VS_SHA1,PS_SHA1` を指定すると、対応する位置一致 draw を省く。複数組はセミコロン区切り。`all` は位置が一致した全候補を対象にする。サイズの判定に使う行列や置換プロファイルの登録は不要。非表示にした draw は `hidden` に集計し、組の初回記録には `hidden 1` が付く。同じシェーダーの組で描画される他の単位 Quad も対象になる。
+
+GE-Proton-QS には、ツクヨミを表示した回の後半で初出だった4組を指定した `qs-hide-late-quads.conf` と、全位置一致を対象とする `qs-hide-all-quads.conf` を用意する。通常設定と比較する場合は、起動オプションの `DXVK_CONFIG_FILE` を `qs-diagnostics.conf` に戻す。
+
+合成テストの `--expect-hidden` は、位置が一致した14件の中心画素がクリア色になり、残り3件（パイプライン統計クエリ、複数インスタンス、バッファ観測の失効）の中心画素が描画されることを検証する。

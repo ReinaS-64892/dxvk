@@ -74,7 +74,8 @@ struct Vertex {
 };
 
 int main(int argc, char** argv) {
-  bool probePosition = argc == 2 && !std::strcmp(argv[1], "--probe-position");
+  bool expectHidden = argc == 2 && !std::strcmp(argv[1], "--expect-hidden");
+  bool probePosition = expectHidden || (argc == 2 && !std::strcmp(argv[1], "--probe-position"));
   bool probeDynamic = probePosition || (argc == 2 && !std::strcmp(argv[1], "--probe-dynamic"));
   auto vsBytecode = compile(VertexShader, "vs_5_0");
   auto psBytecode = compile(PixelShader, "ps_5_0");
@@ -300,7 +301,14 @@ int main(int argc, char** argv) {
     auto pixel = static_cast<const uint8_t*>(mapped.pData) + TileSize / 2 * mapped.RowPitch
       + (i * TileSize + TileSize / 2) * 4;
 
-    if (pixel[0] < 120 || pixel[0] > 136 || pixel[1] < 120 || pixel[1] > 136 || pixel[2] != 255 || pixel[3] != 255) {
+    // The scoped query, instanced draw and invalidated mapped buffers
+    // still render when all recognized position quads are hidden.
+    bool hidden = expectHidden && i != 6 && i != 7 && i != 13;
+    bool matches = hidden
+      ? pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0 && pixel[3] == 0
+      : pixel[0] >= 120 && pixel[0] <= 136 && pixel[1] >= 120 && pixel[1] <= 136 && pixel[2] == 255 && pixel[3] == 255;
+
+    if (!matches) {
       std::fprintf(stderr, "Unexpected center pixel in tile %u (%u, %u, %u, %u)\n",
         i, pixel[0], pixel[1], pixel[2], pixel[3]);
       ctx->Unmap(staging.Get(), 0);

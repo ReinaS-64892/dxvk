@@ -37,6 +37,9 @@ namespace dxvk {
       this->quadSubdivision = subdivisions == "32" ? 32u : 128u;
       this->quadSubdivisionDiagnostics = config.getOption<bool>("d3d11.quadSubdivisionDiagnostics", false);
       this->quadSubdivisionProfiles = config.getOption<std::string>("d3d11.quadSubdivisionProfiles", "");
+
+      if (this->quadSubdivisionDiagnostics)
+        this->quadSubdivisionHide = config.getOption<std::string>("d3d11.quadSubdivisionHide", "");
     } else if (subdivisions != "0") {
       Logger::warn("D3D11: quadSubdivision expects 0, 32 or 128");
     }

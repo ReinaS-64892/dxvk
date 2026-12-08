@@ -103,6 +103,30 @@ namespace dxvk {
       m_profiles.push_back(profile);
     }
 
+    std::string_view hidden = options.quadSubdivisionHide;
+    m_hideAll = hidden == "all";
+
+    while (!m_hideAll && !hidden.empty()) {
+      auto end = hidden.find(';');
+      auto pair = hidden.substr(0, end);
+      auto separator = pair.find(',');
+      std::array<Sha1Hash, 2> hashes;
+
+      if (separator == pair.npos || m_hiddenPairs.size() >= MaxProfiles
+       || !parseDigest(pair.substr(0, separator), hashes[0])
+       || !parseDigest(pair.substr(separator + 1), hashes[1])) {
+        Logger::warn("D3D11 quad subdivision: invalid or excess hide pairs, hiding disabled");
+        m_hiddenPairs.clear();
+        break;
+      }
+
+      m_hiddenPairs.push_back(hashes);
+      hidden = end == hidden.npos ? std::string_view() : hidden.substr(end + 1);
+    }
+
+    if (m_hideAll || !m_hiddenPairs.empty())
+      Logger::info("D3D11 quad subdivision: hiding matching position quads for diagnostics");
+
     if (m_subdivisions && m_profiles.empty()) {
       if (m_diagnostics)
         Logger::info("D3D11 quad subdivision: detecting candidates without replacement profiles");
@@ -457,7 +481,7 @@ namespace dxvk {
   }
 
 
-  void D3D11QuadSubdivision::probePositions(
+  bool D3D11QuadSubdivision::probePositions(
           const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw) {
     const auto* layout = state.ia.inputLayout.ptr();
     const auto& ib = state.ia.indexBuffer;
@@ -465,20 +489,20 @@ namespace dxvk {
     if (!layout || layout->quadPositionAttribute >= layout->GetAttributeCount() || !ib.buffer
      || layout->quadSignature != state.vs->quadSignature
      || (ib.format != DXGI_FORMAT_R16_UINT && ib.format != DXGI_FORMAT_R32_UINT))
-      return;
+      return false;
 
     auto position = layout->GetInput(layout->quadPositionAttribute).attribute();
     const auto& vb = state.ia.vertexBuffers[position.binding];
 
     if (!vb.buffer || vb.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES
      || position.offset + 3 * sizeof(float) > vb.stride)
-      return;
+      return false;
 
     for (uint32_t i = 0; i < layout->GetBindingCount(); i++) {
       auto binding = layout->GetInput(layout->GetAttributeCount() + i).binding();
 
       if (binding.binding == position.binding && binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX)
-        return;
+        return false;
     }
 
     auto vertices = bufferData(*vb.buffer.ptr(), 0, vb.buffer->Desc()->ByteWidth);
@@ -493,7 +517,7 @@ namespace dxvk {
 
     if (!vertices.data || !indices.data) {
       count(&Counters::positionUnknown);
-      return;
+      return false;
     }
 
     count(&Counters::positionChecked);
@@ -502,16 +526,26 @@ namespace dxvk {
     quad.stride = vb.stride;
     quad.attributes[0] = { position.offset, 3 };
 
-    if (readQuad(quad, vertices, vb.offset, indices, ib.offset,
-                 ib.format == DXGI_FORMAT_R16_UINT ? 2u : 4u, draw)) {
-      count(&Counters::positionQuads);
-      reportQuad(state, position.binding, mapped, true);
+    if (!readQuad(quad, vertices, vb.offset, indices, ib.offset,
+                  ib.format == DXGI_FORMAT_R16_UINT ? 2u : 4u, draw))
+      return false;
+
+    count(&Counters::positionQuads);
+
+    bool hide = m_hideAll;
+
+    if (!hide && !m_hiddenPairs.empty()) {
+      std::array pair = { state.vs->quadDigest, state.ps->quadDigest };
+      hide = std::find(m_hiddenPairs.begin(), m_hiddenPairs.end(), pair) != m_hiddenPairs.end();
     }
+
+    reportQuad(state, position.binding, mapped, true, hide);
+    return hide;
   }
 
 
   void D3D11QuadSubdivision::reportQuad(
-          const D3D11ContextState& state, uint32_t slot, bool mapped, bool positionOnly) {
+          const D3D11ContextState& state, uint32_t slot, bool mapped, bool positionOnly, bool hidden) {
     const auto& vs = state.vs->quadDigest;
     const auto& ps = state.ps->quadDigest;
 
@@ -531,7 +565,7 @@ namespace dxvk {
       ", PS dump name ", state.ps->GetCommonShader()->GetName(),
       ", candidate ", m_counts.candidates, ", vertex slot ", slot,
       ", stride ", vb.stride, ", VB usage ", uint32_t(vb.buffer->Desc()->Usage),
-      ", IB usage ", uint32_t(ib.buffer->Desc()->Usage), ", mapped ", mapped));
+      ", IB usage ", uint32_t(ib.buffer->Desc()->Usage), ", mapped ", mapped, ", hidden ", hidden));
 
     const auto& bindings = state.cbv[D3D11ShaderType::eVertex];
 
@@ -546,7 +580,7 @@ namespace dxvk {
   }
 
 
-  D3D11QuadSubdivision::Mesh D3D11QuadSubdivision::prepareDraw(
+  D3D11QuadSubdivision::DrawResult D3D11QuadSubdivision::prepareDraw(
           D3D11Device& device, const D3D11ContextState& state,
           const VkDrawIndexedIndirectCommand& draw, bool statisticsActive) {
     if (draw.indexCount != 6)
@@ -556,7 +590,7 @@ namespace dxvk {
 
     auto unsupported = [&] (uint64_t Counters::*reason) {
       count(reason);
-      return Mesh();
+      return DrawResult();
     };
 
     if (draw.instanceCount != 1 || draw.firstInstance != 0) {
@@ -575,8 +609,10 @@ namespace dxvk {
      || (state.rs.state && state.rs.state->Desc().FillMode != D3D11_FILL_SOLID))
       return unsupported(&Counters::unsupported);
 
-    if (m_diagnostics)
-      probePositions(state, draw);
+    if (m_diagnostics && probePositions(state, draw)) {
+      count(&Counters::hidden);
+      return { { }, true };
+    }
 
     auto* layout = ia.inputLayout.ptr();
     const auto& ib = ia.indexBuffer;
@@ -720,7 +756,7 @@ namespace dxvk {
       count(&Counters::meshUnavailable);
     }
 
-    return mesh;
+    return { std::move(mesh), false };
   }
 
 
@@ -744,7 +780,7 @@ namespace dxvk {
       ", position_checked=", m_counts.positionChecked, ", position_unknown=", m_counts.positionUnknown,
       ", position_quad=", m_counts.positionQuads, ", profile_mismatch=", m_counts.profileMismatch, ", matrix_unknown=", m_counts.matrixUnknown,
       ", below_100=", m_counts.belowThreshold, ", mesh_unavailable=", m_counts.meshUnavailable,
-      ", replaced=", m_counts.replaced, ", cache_bytes=", m_meshBytes,
+      ", replaced=", m_counts.replaced, ", hidden=", m_counts.hidden, ", cache_bytes=", m_meshBytes,
       ", snapshot_bytes=", m_snapshotBytes.load(std::memory_order_relaxed)));
   }
 
