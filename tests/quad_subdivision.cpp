@@ -74,6 +74,7 @@ struct Vertex {
 };
 
 int main(int argc, char** argv) {
+  bool probeDynamic = argc == 2 && !std::strcmp(argv[1], "--probe-dynamic");
   auto vsBytecode = compile(VertexShader, "vs_5_0");
   auto psBytecode = compile(PixelShader, "ps_5_0");
 
@@ -143,8 +144,8 @@ int main(int argc, char** argv) {
   ctx1->VSSetConstantBuffers1(2, 1, cb.GetAddressOf(), &firstConstant, &constantCount);
 
   constexpr UINT TileSize = 64;
-  constexpr UINT TileCount = 11;
-  D3D11_TEXTURE2D_DESC textureDesc = { TileSize * TileCount, TileSize, 1, 1,
+  const UINT tileCount = probeDynamic ? 15 : 11;
+  D3D11_TEXTURE2D_DESC textureDesc = { TileSize * tileCount, TileSize, 1, 1,
     DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET };
   ComPtr<ID3D11Texture2D> target, staging;
   ComPtr<ID3D11RenderTargetView> rtv;
@@ -202,6 +203,49 @@ int main(int argc, char** argv) {
   ctx1->UpdateSubresource1(cb.Get(), 0, &row, matrix + 4, 0, 0, 0);
   draw(); // Adjacent writes have now established all four rows.
 
+  if (probeDynamic) {
+    auto dynamic = [&] (UINT bind, UINT bytes) {
+      D3D11_BUFFER_DESC desc = { bytes, D3D11_USAGE_DYNAMIC, bind, D3D11_CPU_ACCESS_WRITE };
+      ComPtr<ID3D11Buffer> buffer;
+      check(device->CreateBuffer(&desc, nullptr, &buffer), "CreateBuffer dynamic");
+      return buffer;
+    };
+
+    auto write = [&] (ID3D11Buffer* buffer, D3D11_MAP type, const void* data, size_t size) {
+      D3D11_MAPPED_SUBRESOURCE map;
+      check(ctx->Map(buffer, 0, type, 0, &map), "Map dynamic");
+      std::memcpy(map.pData, data, size);
+      ctx->Unmap(buffer, 0);
+    };
+
+    auto dynamicVb = dynamic(D3D11_BIND_VERTEX_BUFFER, sizeof(vertices));
+    auto dynamicIb = dynamic(D3D11_BIND_INDEX_BUFFER, sizeof(indices32));
+    auto writeDiscard = [&] {
+      write(dynamicVb.Get(), D3D11_MAP_WRITE_DISCARD, vertices, sizeof(vertices));
+      write(dynamicIb.Get(), D3D11_MAP_WRITE_DISCARD, indices32, sizeof(indices32));
+    };
+
+    writeDiscard();
+    ctx->IASetVertexBuffers(1, 1, dynamicVb.GetAddressOf(), &stride, &vertexOffset);
+    ctx->IASetIndexBuffer(dynamicIb.Get(), DXGI_FORMAT_R32_UINT, sizeof(uint32_t));
+    draw();
+
+    // Only touch the unused padding bytes before issuing another draw.
+    write(dynamicVb.Get(), D3D11_MAP_WRITE_NO_OVERWRITE, vertices, sizeof(Vertex));
+    write(dynamicIb.Get(), D3D11_MAP_WRITE_NO_OVERWRITE, indices32, sizeof(uint32_t));
+    draw();
+
+    ComPtr<ID3D11DeviceContext> deferred;
+    ComPtr<ID3D11CommandList> commands;
+    check(device->CreateDeferredContext(0, &deferred), "CreateDeferredContext");
+    check(deferred->FinishCommandList(FALSE, &commands), "FinishCommandList");
+    ctx->ExecuteCommandList(commands.Get(), TRUE);
+    draw();
+
+    writeDiscard();
+    draw();
+  }
+
   D3D11_QUERY_DATA_PIPELINE_STATISTICS stats = { };
   HRESULT status;
   while ((status = ctx->GetData(query.Get(), &stats, sizeof(stats), 0)) == S_FALSE)
@@ -222,11 +266,11 @@ int main(int argc, char** argv) {
   for (UINT y = 0; y < TileSize; y++) {
     auto rowBytes = static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch;
 
-    for (UINT x = 0; x < 4 * TileSize * TileCount; x++)
+    for (UINT x = 0; x < 4 * TileSize * tileCount; x++)
       checksum = (checksum ^ rowBytes[x]) * 16777619u;
   }
 
-  for (UINT i = 0; i < TileCount; i++) {
+  for (UINT i = 0; i < tileCount; i++) {
     auto pixel = static_cast<const uint8_t*>(mapped.pData) + TileSize / 2 * mapped.RowPitch
       + (i * TileSize + TileSize / 2) * 4;
 

@@ -250,7 +250,7 @@ namespace dxvk {
     auto commandList = static_cast<D3D11CommandList*>(pCommandList);
 
     if (auto* subdivision = m_parent->GetQuadSubdivision())
-      subdivision->invalidateConstants();
+      subdivision->invalidateTrackedBuffers();
 
     // Reset dirty binding tracking before submitting any CS chunks.
     // This is needed so that any submission that might occur during
@@ -322,8 +322,10 @@ namespace dxvk {
       auto buffer = static_cast<D3D11Buffer*>(pResource);
       HRESULT hr = MapBuffer(buffer, MapType, MapFlags, pMappedResource);
 
-      if (unlikely(m_parent->GetQuadSubdivision()) && SUCCEEDED(hr) && MapType != D3D11_MAP_READ)
-        buffer->InvalidateQuadData();
+      if (auto* subdivision = m_parent->GetQuadSubdivision()) {
+        if (SUCCEEDED(hr) && MapType != D3D11_MAP_READ)
+          subdivision->onMap(*buffer, MapType);
+      }
 
       return hr;
     } else {
@@ -336,14 +338,21 @@ namespace dxvk {
   void STDMETHODCALLTYPE D3D11ImmediateContext::Unmap(
           ID3D11Resource*             pResource,
           UINT                        Subresource) {
-    // Since it is very uncommon for images to be mapped compared
-    // to buffers, we count the currently mapped images in order
-    // to avoid a virtual method call in the common case.
-    if (unlikely(m_mappedImageCount > 0)) {
+    auto* subdivision = m_parent->GetQuadSubdivision();
+    bool inspectGeometry = subdivision && subdivision->observesMappedGeometry();
+
+    // Diagnostics need to see successful buffer unmaps. Otherwise avoid
+    // a resource type query when no images are currently mapped.
+    if (unlikely(pResource && (m_mappedImageCount > 0 || inspectGeometry))) {
       D3D11_RESOURCE_DIMENSION resourceDim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
       pResource->GetType(&resourceDim);
 
-      if (resourceDim != D3D11_RESOURCE_DIMENSION_BUFFER) {
+      if (resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        if (inspectGeometry) {
+          D3D10DeviceLock lock = LockContext();
+          subdivision->onUnmap(*static_cast<D3D11Buffer*>(pResource));
+        }
+      } else if (m_mappedImageCount > 0) {
         D3D10DeviceLock lock = LockContext();
         UnmapImage(GetCommonTexture(pResource), Subresource);
       }

@@ -92,3 +92,13 @@ DXVK_CONFIG_FILE=Z:/home/reina/dxvk-qs/GE-Proton-QS/qs-diagnostics.conf DXVK_LOG
 ```
 
 対象の海面を表示した後、VRChat を通常終了する。ログの `D3D11 quad subdivision` 行で候補数と対象外理由を確認する。初回の診断設定ではプロファイルが空なので、置換数の期待値は0。プレイヤーの描画方式、メッシュと行列の配置、DXBC を照合できた組を登録してから32と128を比較する。
+
+## VRChat 初回ログからの診断更新
+
+RTX 3060 の初回ログの最終集計は候補114,688件、対象外96,619件、ジオメトリ不明18,069件、形状一致0件。最初にジオメトリ不明として記録された組は VB・IB とも `D3D11_USAGE_DYNAMIC`。ログは累積値なので、その組と後半の海面を関連付ける証拠はまだない。
+
+診断が有効なときは、immediate context の WRITE_DISCARD と Unmap を経た動的 VB/IB について、既存の CPU マッピングから候補 draw が参照するバイトを調べる。既知の世代に対する WRITE_NO_OVERWRITE も観測する。GPU copy、DiscardResource、外部公開、deferred command list の再生などで観測可能な範囲を失効させる。動的ジオメトリは診断専用で、プロファイルが一致しても元 draw を発行する。
+
+`mapped_geometry` は動的マッピングを参照できた候補数、`dynamic_quad` はそのうち形状が一致した件数。比較のため、従来の `unsupported` 集計を描画状態・レイアウト・属性に分けた。形状一致ログには候補の通し番号、VS/PS のダンプ名、VS の定数バッファ範囲も含める。
+
+合成テストは `--probe-dynamic` を指定すると、動的 VB/IB の WRITE_DISCARD、WRITE_NO_OVERWRITE、command list 再生による失効、再マップによる復帰を検証する。診断を有効にしてプロファイルを指定した場合、追加した4 draw のうち `dynamic_quad=3`、`geometry_unknown=1`、全体の置換件数は4件。

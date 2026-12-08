@@ -4732,16 +4732,16 @@ namespace dxvk {
           ID3D11Resource*                   pResource) {
     auto buffer = static_cast<D3D11Buffer*>(pResource);
 
-    if constexpr (!IsDeferred) {
-      if (unlikely(m_parent->GetQuadSubdivision()))
-        buffer->InvalidateQuadData();
-    }
-
     if (buffer->GetMapMode() != D3D11_COMMON_BUFFER_MAP_MODE_NONE) {
       D3D11_MAPPED_SUBRESOURCE sr;
 
       Map(pResource, 0, D3D11_MAP_WRITE_DISCARD, 0, &sr);
       Unmap(pResource, 0);
+    }
+
+    if constexpr (!IsDeferred) {
+      if (unlikely(m_parent->GetQuadSubdivision()))
+        buffer->InvalidateQuadData();
     }
   }
 

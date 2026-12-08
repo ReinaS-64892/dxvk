@@ -173,6 +173,8 @@ namespace dxvk {
 
     void InvalidateQuadData() {
       m_quadKnownEnd = 0;
+      m_quadPendingMapEpoch = 0;
+      m_quadMappedEpoch = 0;
     }
 
     void ExposeQuadData() {
@@ -234,6 +236,8 @@ namespace dxvk {
 
     std::unique_ptr<uint8_t[]>     m_quadData;
     uint64_t                      m_quadDataEpoch = 0;
+    uint64_t                      m_quadPendingMapEpoch = 0;
+    uint64_t                      m_quadMappedEpoch = 0;
     uint32_t                      m_quadKnownBegin = 0;
     uint32_t                      m_quadKnownEnd = 0;
     std::atomic<bool>             m_quadDataExternal = { false };

@@ -43,9 +43,16 @@ namespace dxvk {
     void updateBuffer(D3D11Buffer& buffer, size_t offset, size_t size,
                       const void* data, bool discard);
 
-    void invalidateConstants() {
-      m_constantEpoch.fetch_add(1, std::memory_order_relaxed);
+    void invalidateTrackedBuffers() {
+      m_bufferEpoch.fetch_add(1, std::memory_order_relaxed);
     }
+
+    bool observesMappedGeometry() const {
+      return m_diagnostics;
+    }
+
+    void onMap(D3D11Buffer& buffer, D3D11_MAP type);
+    void onUnmap(D3D11Buffer& buffer);
 
     void releaseSnapshot(size_t bytes) {
       m_snapshotBytes.fetch_sub(bytes, std::memory_order_relaxed);
@@ -102,10 +109,14 @@ namespace dxvk {
     struct Counters {
       uint64_t candidates = 0;
       uint64_t unsupported = 0;
+      uint64_t layoutUnsupported = 0;
+      uint64_t attributesUnsupported = 0;
       uint64_t instanced = 0;
       uint64_t dataUnknown = 0;
       uint64_t shapeMismatch = 0;
       uint64_t quads = 0;
+      uint64_t dynamicQuads = 0;
+      uint64_t mappedGeometry = 0;
       uint64_t profileMismatch = 0;
       uint64_t matrixUnknown = 0;
       uint64_t belowThreshold = 0;
@@ -116,9 +127,15 @@ namespace dxvk {
     uint32_t m_subdivisions;
     bool m_diagnostics;
     std::vector<Profile> m_profiles;
-    std::vector<std::array<Sha1Hash, 2>> m_reportedPairs;
+    struct ReportedQuad {
+      Sha1Hash vs;
+      Sha1Hash ps;
+      bool mapped;
+    };
+
+    std::vector<ReportedQuad> m_reportedPairs;
     std::atomic<size_t> m_snapshotBytes = { 0u };
-    std::atomic<uint64_t> m_constantEpoch = { 1u };
+    std::atomic<uint64_t> m_bufferEpoch = { 1u };
     std::vector<CachedMesh> m_meshes;
     size_t m_meshBytes = 0;
     Counters m_counts;
@@ -126,6 +143,8 @@ namespace dxvk {
     bool reserveSnapshot(size_t bytes);
 
     BufferData bufferData(const D3D11Buffer& buffer, uint64_t offset, size_t size) const;
+
+    BufferData mappedGeometry(const D3D11Buffer& buffer) const;
 
     static bool readQuad(Quad& quad,
                          BufferData vertices, uint32_t vertexOffset,
