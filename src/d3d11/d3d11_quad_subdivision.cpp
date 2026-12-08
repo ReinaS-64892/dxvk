@@ -14,10 +14,13 @@ namespace dxvk {
 
   namespace {
 
-    constexpr uint32_t MaxSubdivisions = 512;
+    constexpr uint32_t StandardSubdivisionLimit = 512;
     constexpr size_t MaxSnapshotBytes = 32u << 20;
     constexpr size_t MaxDefaultGeometryBufferBytes = 64u << 10;
-    constexpr size_t MaxMeshBytes = 64u << 20;
+    constexpr size_t StandardMeshBudget = 64u << 20;
+    // A 2048x2048 grid at Unity's 48-byte stride needs about 288 MiB
+    // for positions, the remaining vertex attributes and 32-bit indices.
+    constexpr size_t LargeMeshBudget = 320u << 20;
     constexpr size_t MaxMeshes = 64;
     constexpr size_t MaxProfiles = 32;
     constexpr size_t MaxReportedPairs = 64;
@@ -79,6 +82,8 @@ namespace dxvk {
   D3D11QuadSubdivision::D3D11QuadSubdivision(const D3D11Options& options)
   : m_subdivisions(options.quadSubdivision),
     m_cellSize(options.quadSubdivisionCellSize),
+    m_maxSubdivisions(options.quadSubdivisionMaxSubdivisions),
+    m_meshBudget(m_maxSubdivisions > StandardSubdivisionLimit ? LargeMeshBudget : StandardMeshBudget),
     m_diagnostics(options.quadSubdivisionDiagnostics) {
     std::string_view profiles = options.quadSubdivisionProfiles;
 
@@ -155,6 +160,10 @@ namespace dxvk {
           ", PS ", pair[1].toString(), " to ", m_capturePath));
       }
     }
+
+    if (m_cellSize && m_diagnostics)
+      Logger::info(str::format("D3D11 quad subdivision: adaptive cell size ", m_cellSize,
+        " m, subdivision limit ", m_maxSubdivisions, ", mesh budget ", m_meshBudget >> 20, " MiB"));
 
     if ((m_subdivisions || m_cellSize) && m_profiles.empty()) {
       if (m_diagnostics)
@@ -416,7 +425,7 @@ namespace dxvk {
     bool useShortIndices = vertexCount <= 0x10000u;
     size_t bytes = vertexBytes + indexCount * (useShortIndices ? sizeof(uint16_t) : sizeof(uint32_t));
 
-    if (m_meshes.size() == MaxMeshes || bytes > MaxMeshBytes - m_meshBytes)
+    if (m_meshes.size() == MaxMeshes || bytes > m_meshBudget - m_meshBytes)
       return { };
 
     try {
@@ -501,6 +510,7 @@ namespace dxvk {
 
         Mesh mesh;
         mesh.vertices = upload(vertexBytes, D3D11_BIND_VERTEX_BUFFER, vertices.data());
+        std::vector<uint8_t>().swap(vertices);
         mesh.indices = upload(indices.size() * sizeof(Index), D3D11_BIND_INDEX_BUFFER, indices.data());
         mesh.indexType = useShortIndices ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
         mesh.indexCount = uint32_t(indices.size());
@@ -887,11 +897,13 @@ namespace dxvk {
     }
 
     double requested = m_cellSize ? std::ceil(scale / m_cellSize) : m_subdivisions;
-    uint32_t subdivisions = uint32_t(std::min(requested, double(MaxSubdivisions)));
+    uint32_t subdivisions = m_cellSize
+      ? uint32_t(std::min(requested, double(m_maxSubdivisions)))
+      : m_subdivisions;
     auto mesh = getMesh(device, quad, subdivisions);
 
     if (mesh.indexCount) {
-      if (requested > MaxSubdivisions)
+      if (requested > subdivisions)
         count(&Counters::adaptiveCapped);
 
       if (m_diagnostics && !m_counts.replaced)

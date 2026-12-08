@@ -147,6 +147,8 @@ namespace dxvk {
 
     uint32_t m_subdivisions;
     uint32_t m_cellSize;
+    uint32_t m_maxSubdivisions;
+    size_t m_meshBudget;
     bool m_diagnostics;
     bool m_hideAll = false;
     bool m_mappedProfiles = false;

@@ -33,12 +33,27 @@ namespace dxvk {
 
     auto subdivisions = config.getOption<std::string>("d3d11.quadSubdivision", "0");
 
-    if (subdivisions == "10m")
+    if (subdivisions == "1m")
+      this->quadSubdivisionCellSize = 1;
+    else if (subdivisions == "10m")
       this->quadSubdivisionCellSize = 10;
     else if (subdivisions == "32")
       this->quadSubdivision = 32;
     else if (subdivisions == "128")
       this->quadSubdivision = 128;
+
+    if (this->quadSubdivisionCellSize) {
+      constexpr int32_t maxLimit = 2048;
+      int32_t defaultLimit = this->quadSubdivisionCellSize == 1 ? maxLimit : 512;
+      auto limit = config.getOption<int32_t>("d3d11.quadSubdivisionMaxSubdivisions", defaultLimit);
+
+      if (limit < 1 || limit > maxLimit) {
+        Logger::warn("D3D11: quadSubdivisionMaxSubdivisions expects a value from 1 to 2048, using the mode default");
+        limit = defaultLimit;
+      }
+
+      this->quadSubdivisionMaxSubdivisions = uint32_t(limit);
+    }
 
     if (this->quadSubdivision || this->quadSubdivisionCellSize) {
       this->quadSubdivisionDiagnostics = config.getOption<bool>("d3d11.quadSubdivisionDiagnostics", false);
@@ -52,7 +67,7 @@ namespace dxvk {
           this->quadSubdivisionCapturePath = env::getEnvVar("DXVK_QUAD_CAPTURE_PATH");
       }
     } else if (subdivisions != "0") {
-      Logger::warn("D3D11: quadSubdivision expects 0, 32, 128 or 10m");
+      Logger::warn("D3D11: quadSubdivision expects 0, 32, 128, 10m or 1m");
     }
 
     // Clamp LOD bias so that people don't abuse this in unintended ways

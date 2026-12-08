@@ -75,6 +75,8 @@ struct Vertex {
 
 int main(int argc, char** argv) {
   bool probeAdaptive = argc == 2 && !std::strcmp(argv[1], "--probe-adaptive");
+  bool probeMeterMax = argc == 2 && !std::strcmp(argv[1], "--probe-meter-max");
+  bool probeMeter = probeMeterMax || (argc == 2 && !std::strcmp(argv[1], "--probe-meter"));
   bool probeRuntime = argc == 2 && !std::strcmp(argv[1], "--probe-runtime-mapping");
   bool probeCapture = probeRuntime || (argc == 2 && !std::strcmp(argv[1], "--probe-capture"));
   bool expectHidden = argc == 2 && !std::strcmp(argv[1], "--expect-hidden");
@@ -150,7 +152,7 @@ int main(int argc, char** argv) {
 
   constexpr UINT TileSize = 64;
   const UINT tileCount = 11 + (probeDynamic ? 4 : 0) + (probePosition ? 2 : 0)
-    + (probeRuntime ? 1 : 0) + (probeAdaptive ? 4 : 0);
+    + (probeRuntime ? 1 : 0) + (probeAdaptive ? 4 : 0) + (probeMeter ? 2 : 0);
   D3D11_TEXTURE2D_DESC textureDesc = { TileSize * tileCount, TileSize, 1, 1,
     DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET };
   ComPtr<ID3D11Texture2D> target, staging;
@@ -192,6 +194,25 @@ int main(int argc, char** argv) {
     scale(3000.0f, 1000.0f); draw();
     scale(6000.0f, 1500.0f); draw();
     scale(1500.0f, 1500.0f); draw();
+  }
+
+  if (probeMeter) {
+    struct PaddedVertex {
+      Vertex data;
+      float padding[7] = { };
+    };
+
+    std::array<PaddedVertex, 5> padded;
+    for (size_t i = 0; i < padded.size(); i++)
+      padded[i].data = vertices[i];
+
+    auto paddedBuffer = immutable(D3D11_BIND_VERTEX_BUFFER, padded);
+    UINT paddedStride = sizeof(PaddedVertex), paddedOffset = paddedStride;
+    ctx->IASetVertexBuffers(1, 1, paddedBuffer.GetAddressOf(), &paddedStride, &paddedOffset);
+    scale(probeMeterMax ? 3000.0f : 1500.0f, 1500.0f);
+    draw();
+    draw();
+    ctx->IASetVertexBuffers(1, 1, vb.GetAddressOf(), &stride, &vertexOffset);
   }
 
   if (probeCapture) {
