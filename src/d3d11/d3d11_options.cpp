@@ -33,8 +33,14 @@ namespace dxvk {
 
     auto subdivisions = config.getOption<std::string>("d3d11.quadSubdivision", "0");
 
-    if (subdivisions == "32" || subdivisions == "128") {
-      this->quadSubdivision = subdivisions == "32" ? 32u : 128u;
+    if (subdivisions == "10m")
+      this->quadSubdivisionCellSize = 10;
+    else if (subdivisions == "32")
+      this->quadSubdivision = 32;
+    else if (subdivisions == "128")
+      this->quadSubdivision = 128;
+
+    if (this->quadSubdivision || this->quadSubdivisionCellSize) {
       this->quadSubdivisionDiagnostics = config.getOption<bool>("d3d11.quadSubdivisionDiagnostics", false);
       this->quadSubdivisionProfiles = config.getOption<std::string>("d3d11.quadSubdivisionProfiles", "");
 
@@ -46,7 +52,7 @@ namespace dxvk {
           this->quadSubdivisionCapturePath = env::getEnvVar("DXVK_QUAD_CAPTURE_PATH");
       }
     } else if (subdivisions != "0") {
-      Logger::warn("D3D11: quadSubdivision expects 0, 32 or 128");
+      Logger::warn("D3D11: quadSubdivision expects 0, 32, 128 or 10m");
     }
 
     // Clamp LOD bias so that people don't abuse this in unintended ways

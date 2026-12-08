@@ -106,6 +106,7 @@ namespace dxvk {
     bool ignoreExplicitFlush = false;
 
     uint32_t quadSubdivision = 0;
+    uint32_t quadSubdivisionCellSize = 0;
     bool quadSubdivisionDiagnostics = false;
     std::string quadSubdivisionProfiles;
     std::string quadSubdivisionHide;

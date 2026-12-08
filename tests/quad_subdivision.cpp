@@ -74,6 +74,7 @@ struct Vertex {
 };
 
 int main(int argc, char** argv) {
+  bool probeAdaptive = argc == 2 && !std::strcmp(argv[1], "--probe-adaptive");
   bool probeRuntime = argc == 2 && !std::strcmp(argv[1], "--probe-runtime-mapping");
   bool probeCapture = probeRuntime || (argc == 2 && !std::strcmp(argv[1], "--probe-capture"));
   bool expectHidden = argc == 2 && !std::strcmp(argv[1], "--expect-hidden");
@@ -148,7 +149,8 @@ int main(int argc, char** argv) {
   ctx1->VSSetConstantBuffers1(2, 1, cb.GetAddressOf(), &firstConstant, &constantCount);
 
   constexpr UINT TileSize = 64;
-  const UINT tileCount = 11 + (probeDynamic ? 4 : 0) + (probePosition ? 2 : 0) + (probeRuntime ? 1 : 0);
+  const UINT tileCount = 11 + (probeDynamic ? 4 : 0) + (probePosition ? 2 : 0)
+    + (probeRuntime ? 1 : 0) + (probeAdaptive ? 4 : 0);
   D3D11_TEXTURE2D_DESC textureDesc = { TileSize * tileCount, TileSize, 1, 1,
     DXGI_FORMAT_R8G8B8A8_UNORM, { 1, 0 }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET };
   ComPtr<ID3D11Texture2D> target, staging;
@@ -184,6 +186,13 @@ int main(int argc, char** argv) {
     matrix[10] = sz;
     ctx->UpdateSubresource(cb.Get(), 0, nullptr, constants.data(), 0, 0);
   };
+
+  if (probeAdaptive) {
+    scale(1500.0f, 1500.0f); draw();
+    scale(3000.0f, 1000.0f); draw();
+    scale(6000.0f, 1500.0f); draw();
+    scale(1500.0f, 1500.0f); draw();
+  }
 
   if (probeCapture) {
     auto dynamicDesc = cbDesc;

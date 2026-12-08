@@ -14,6 +14,7 @@ namespace dxvk {
 
   namespace {
 
+    constexpr uint32_t MaxSubdivisions = 512;
     constexpr size_t MaxSnapshotBytes = 32u << 20;
     constexpr size_t MaxDefaultGeometryBufferBytes = 64u << 10;
     constexpr size_t MaxMeshBytes = 64u << 20;
@@ -77,6 +78,7 @@ namespace dxvk {
 
   D3D11QuadSubdivision::D3D11QuadSubdivision(const D3D11Options& options)
   : m_subdivisions(options.quadSubdivision),
+    m_cellSize(options.quadSubdivisionCellSize),
     m_diagnostics(options.quadSubdivisionDiagnostics) {
     std::string_view profiles = options.quadSubdivisionProfiles;
 
@@ -154,7 +156,7 @@ namespace dxvk {
       }
     }
 
-    if (m_subdivisions && m_profiles.empty()) {
+    if ((m_subdivisions || m_cellSize) && m_profiles.empty()) {
       if (m_diagnostics)
         Logger::info("D3D11 quad subdivision: detecting candidates without replacement profiles");
       else
@@ -400,85 +402,25 @@ namespace dxvk {
   }
 
 
-  D3D11QuadSubdivision::Mesh D3D11QuadSubdivision::getMesh(D3D11Device& device, const Quad& quad) {
+  D3D11QuadSubdivision::Mesh D3D11QuadSubdivision::getMesh(
+          D3D11Device& device, const Quad& quad, uint32_t n) {
     for (const auto& entry : m_meshes) {
-      if (entry.quad == quad)
+      if (entry.subdivisions == n && entry.quad == quad)
         return entry.mesh;
     }
 
-    uint32_t n = m_subdivisions;
     uint32_t side = n + 1;
-    size_t vertexBytes = size_t(side) * side * quad.stride;
+    size_t vertexCount = size_t(side) * side;
+    size_t vertexBytes = vertexCount * quad.stride;
     size_t indexCount = size_t(n) * n * 6;
-    size_t bytes = vertexBytes + indexCount * sizeof(uint16_t);
+    bool useShortIndices = vertexCount <= 0x10000u;
+    size_t bytes = vertexBytes + indexCount * (useShortIndices ? sizeof(uint16_t) : sizeof(uint32_t));
 
     if (m_meshes.size() == MaxMeshes || bytes > MaxMeshBytes - m_meshBytes)
       return { };
 
     try {
       std::vector<uint8_t> vertices(vertexBytes);
-      std::vector<uint16_t> indices;
-      indices.reserve(indexCount);
-
-      uint32_t firstTriangle = (1u << quad.corners[0]) | (1u << quad.corners[1]) | (1u << quad.corners[2]);
-
-      for (uint32_t triangle = 0; triangle < 6; triangle += 3) {
-        uint32_t a = quad.corners[triangle];
-        uint32_t b = quad.corners[triangle + 1];
-        uint32_t c = quad.corners[triangle + 2];
-
-        auto grid = [&] (uint32_t i, uint32_t j) -> uint16_t {
-          uint32_t k = n - i - j;
-          uint32_t x = (a & 1) * k + (b & 1) * i + (c & 1) * j;
-          uint32_t y = (a >> 1) * k + (b >> 1) * i + (c >> 1) * j;
-          return uint16_t(y * side + x);
-        };
-
-        for (uint32_t i = 0; i <= n; i++) {
-          for (uint32_t j = 0; j <= n - i; j++) {
-            uint32_t k = n - i - j;
-            uint16_t vertex = grid(i, j);
-
-            // The first triangle owns the shared diagonal, including its endpoints.
-            uint32_t mask = (k ? 1u << a : 0u) | (i ? 1u << b : 0u) | (j ? 1u << c : 0u);
-
-            if (!triangle || (mask & ~firstTriangle)) {
-              auto* dst = vertices.data() + size_t(vertex) * quad.stride;
-
-              for (uint32_t attr = 0; attr < quad.attributes.size(); attr++) {
-                const auto& attribute = quad.attributes[attr];
-
-                for (uint32_t component = 0; component < attribute.components; component++) {
-                  uint32_t componentIndex = AttributeStarts[attr] + component;
-                  uint32_t va = quad.values[a][componentIndex];
-                  uint32_t vb = quad.values[b][componentIndex];
-                  uint32_t vc = quad.values[c][componentIndex];
-                  uint32_t value = va;
-
-                  if (i == n) {
-                    value = vb;
-                  } else if (j == n) {
-                    value = vc;
-                  } else if (k != n && (va != vb || va != vc)) {
-                    float v = float((bitCast<float>(va) * double(k)
-                                   + bitCast<float>(vb) * double(i)
-                                   + bitCast<float>(vc) * double(j)) / n);
-                    value = bitCast<uint32_t>(v);
-                  }
-
-                  std::memcpy(dst + attribute.offset + component * sizeof(value), &value, sizeof(value));
-                }
-              }
-            }
-
-            if (i + j < n)
-              indices.insert(indices.end(), { vertex, grid(i + 1, j), grid(i, j + 1) });
-
-            if (i + j + 1 < n)
-              indices.insert(indices.end(), { grid(i + 1, j), grid(i + 1, j + 1), grid(i, j + 1) });
-          }
-        }
-      }
 
       auto upload = [&] (size_t size, UINT flags, const void* data) {
         D3D11_BUFFER_DESC desc = { };
@@ -492,13 +434,88 @@ namespace dxvk {
         return buffer->GetBufferSlice();
       };
 
-      Mesh mesh;
-      mesh.vertices = upload(vertexBytes, D3D11_BIND_VERTEX_BUFFER, vertices.data());
-      mesh.indices = upload(indices.size() * sizeof(uint16_t), D3D11_BIND_INDEX_BUFFER, indices.data());
-      mesh.indexCount = uint32_t(indices.size());
+      auto build = [&] (auto index) {
+        using Index = decltype(index);
+        std::vector<Index> indices;
+        indices.reserve(indexCount);
 
-      m_meshes.push_back({ quad, mesh });
+        uint32_t firstTriangle = (1u << quad.corners[0]) | (1u << quad.corners[1]) | (1u << quad.corners[2]);
+
+        for (uint32_t triangle = 0; triangle < 6; triangle += 3) {
+          uint32_t a = quad.corners[triangle];
+          uint32_t b = quad.corners[triangle + 1];
+          uint32_t c = quad.corners[triangle + 2];
+
+          auto grid = [&] (uint32_t i, uint32_t j) -> Index {
+            uint32_t k = n - i - j;
+            uint32_t x = (a & 1) * k + (b & 1) * i + (c & 1) * j;
+            uint32_t y = (a >> 1) * k + (b >> 1) * i + (c >> 1) * j;
+            return Index(y * side + x);
+          };
+
+          for (uint32_t i = 0; i <= n; i++) {
+            for (uint32_t j = 0; j <= n - i; j++) {
+              uint32_t k = n - i - j;
+              Index vertex = grid(i, j);
+
+              // The first triangle owns the shared diagonal, including its endpoints.
+              uint32_t mask = (k ? 1u << a : 0u) | (i ? 1u << b : 0u) | (j ? 1u << c : 0u);
+
+              if (!triangle || (mask & ~firstTriangle)) {
+                auto* dst = vertices.data() + size_t(vertex) * quad.stride;
+
+                for (uint32_t attr = 0; attr < quad.attributes.size(); attr++) {
+                  const auto& attribute = quad.attributes[attr];
+
+                  for (uint32_t component = 0; component < attribute.components; component++) {
+                    uint32_t componentIndex = AttributeStarts[attr] + component;
+                    uint32_t va = quad.values[a][componentIndex];
+                    uint32_t vb = quad.values[b][componentIndex];
+                    uint32_t vc = quad.values[c][componentIndex];
+                    uint32_t value = va;
+
+                    if (i == n) {
+                      value = vb;
+                    } else if (j == n) {
+                      value = vc;
+                    } else if (k != n && (va != vb || va != vc)) {
+                      float v = float((bitCast<float>(va) * double(k)
+                                     + bitCast<float>(vb) * double(i)
+                                     + bitCast<float>(vc) * double(j)) / n);
+                      value = bitCast<uint32_t>(v);
+                    }
+
+                    std::memcpy(dst + attribute.offset + component * sizeof(value), &value, sizeof(value));
+                  }
+                }
+              }
+
+              if (i + j < n)
+                indices.insert(indices.end(), { vertex, grid(i + 1, j), grid(i, j + 1) });
+
+              if (i + j + 1 < n)
+                indices.insert(indices.end(), { grid(i + 1, j), grid(i + 1, j + 1), grid(i, j + 1) });
+            }
+          }
+        }
+
+        Mesh mesh;
+        mesh.vertices = upload(vertexBytes, D3D11_BIND_VERTEX_BUFFER, vertices.data());
+        mesh.indices = upload(indices.size() * sizeof(Index), D3D11_BIND_INDEX_BUFFER, indices.data());
+        mesh.indexType = useShortIndices ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        mesh.indexCount = uint32_t(indices.size());
+        return mesh;
+      };
+
+      auto mesh = useShortIndices ? build(uint16_t(0)) : build(uint32_t(0));
+
+      m_meshes.push_back({ quad, n, mesh });
       m_meshBytes += bytes;
+
+      if (m_diagnostics && m_cellSize)
+        Logger::info(str::format("D3D11 quad subdivision: cached adaptive grid ", n, "x", n,
+          ", triangles ", indexCount / 3, ", index bits ", useShortIndices ? 16 : 32));
+
       return mesh;
     } catch (const DxvkError& e) {
       if (m_diagnostics && !m_counts.meshUnavailable)
@@ -869,14 +886,19 @@ namespace dxvk {
       return { };
     }
 
-    auto mesh = getMesh(device, quad);
+    double requested = m_cellSize ? std::ceil(scale / m_cellSize) : m_subdivisions;
+    uint32_t subdivisions = uint32_t(std::min(requested, double(MaxSubdivisions)));
+    auto mesh = getMesh(device, quad, subdivisions);
 
     if (mesh.indexCount) {
+      if (requested > MaxSubdivisions)
+        count(&Counters::adaptiveCapped);
+
       if (m_diagnostics && !m_counts.replaced)
         Logger::info(str::format("D3D11 quad subdivision: first replacement, VS ", vs.toString(),
           ", PS ", ps.toString(), ", b", profile->slot, ", binding bytes [", cbBase, ", ", cbBase + cbBytes,
-          "), matrix byte offset ", offset, ", scale ", scale, ", subdivisions ", m_subdivisions,
-          ", mapped matrix ", mappedMatrix));
+          "), matrix byte offset ", offset, ", scale ", scale, ", subdivisions ", subdivisions,
+          ", mapped matrix ", mappedMatrix, ", longest grid side ", scale / subdivisions, " m"));
 
       count(&Counters::replaced);
       mesh.slot = binding.binding;
@@ -908,7 +930,8 @@ namespace dxvk {
       ", position_checked=", m_counts.positionChecked, ", position_unknown=", m_counts.positionUnknown,
       ", position_quad=", m_counts.positionQuads, ", profile_mismatch=", m_counts.profileMismatch, ", matrix_unknown=", m_counts.matrixUnknown,
       ", below_100=", m_counts.belowThreshold, ", mesh_unavailable=", m_counts.meshUnavailable,
-      ", replaced=", m_counts.replaced, ", hidden=", m_counts.hidden, ", cache_bytes=", m_meshBytes,
+      ", replaced=", m_counts.replaced, ", hidden=", m_counts.hidden,
+      ", adaptive_capped=", m_counts.adaptiveCapped, ", cache_bytes=", m_meshBytes,
       ", snapshot_bytes=", m_snapshotBytes.load(std::memory_order_relaxed)));
   }
 

@@ -60,7 +60,7 @@ namespace dxvk {
     if (m_d3d11Options.reproducibleCommandStream)
       m_dxvkDevice->setSubmissionTimeout(-1ull);
 
-    if (m_d3d11Options.quadSubdivision && !Is11on12) {
+    if (!Is11on12 && (m_d3d11Options.quadSubdivision || m_d3d11Options.quadSubdivisionCellSize)) {
       auto subdivision = std::make_unique<D3D11QuadSubdivision>(m_d3d11Options);
 
       if (subdivision->enabled())

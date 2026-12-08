@@ -33,6 +33,7 @@ namespace dxvk {
     struct Mesh {
       DxvkBufferSlice vertices;
       DxvkBufferSlice indices;
+      VkIndexType indexType = VK_INDEX_TYPE_UINT16;
       uint32_t indexCount = 0;
       uint32_t slot = 0;
     };
@@ -46,7 +47,7 @@ namespace dxvk {
     ~D3D11QuadSubdivision();
 
     bool enabled() const {
-      return m_subdivisions && (m_diagnostics || !m_profiles.empty());
+      return (m_subdivisions || m_cellSize) && (m_diagnostics || !m_profiles.empty());
     }
 
     void updateBuffer(D3D11Buffer& buffer, size_t offset, size_t size,
@@ -116,6 +117,7 @@ namespace dxvk {
 
     struct CachedMesh {
       Quad quad;
+      uint32_t subdivisions;
       Mesh mesh;
     };
 
@@ -138,11 +140,13 @@ namespace dxvk {
       uint64_t matrixUnknown = 0;
       uint64_t belowThreshold = 0;
       uint64_t meshUnavailable = 0;
+      uint64_t adaptiveCapped = 0;
       uint64_t replaced = 0;
       uint64_t hidden = 0;
     };
 
     uint32_t m_subdivisions;
+    uint32_t m_cellSize;
     bool m_diagnostics;
     bool m_hideAll = false;
     bool m_mappedProfiles = false;
@@ -189,7 +193,7 @@ namespace dxvk {
 
     static double worldScale(const float (&matrix)[16], bool columnStorage);
 
-    Mesh getMesh(D3D11Device& device, const Quad& quad);
+    Mesh getMesh(D3D11Device& device, const Quad& quad, uint32_t subdivisions);
 
     void count(uint64_t Counters::*counter);
     void logSummary() const;

@@ -3616,7 +3616,7 @@ namespace dxvk {
             cIndexType = ib.format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32
           ] (DxvkContext* ctx) mutable {
             ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cMesh.vertices), cStride);
-            ctx->bindIndexBuffer(Forwarder::move(cMesh.indices), VK_INDEX_TYPE_UINT16);
+            ctx->bindIndexBuffer(Forwarder::move(cMesh.indices), cMesh.indexType);
 
             VkDrawIndexedIndirectCommand replacement = { cMesh.indexCount, 1u, 0u, 0, 0u };
             ctx->drawIndexed(1u, &replacement);
