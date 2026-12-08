@@ -868,6 +868,7 @@ namespace dxvk {
         shader->quadSignature = Sha1Hash::compute(signature.getData(0), signature.getSize());
 
       shader->quadDigest = Sha1Hash::compute(pShaderBytecode, BytecodeLength);
+      m_quadSubdivision->captureShader(VK_SHADER_STAGE_VERTEX_BIT, shader->quadDigest, pShaderBytecode, BytecodeLength);
     }
 
     *ppVertexShader = ref(shader);
@@ -1002,8 +1003,10 @@ namespace dxvk {
     
     auto shader = new D3D11PixelShader(this, module);
 
-    if (m_quadSubdivision)
+    if (m_quadSubdivision) {
       shader->quadDigest = Sha1Hash::compute(pShaderBytecode, BytecodeLength);
+      m_quadSubdivision->captureShader(VK_SHADER_STAGE_FRAGMENT_BIT, shader->quadDigest, pShaderBytecode, BytecodeLength);
+    }
 
     *ppPixelShader = ref(shader);
     return S_OK;

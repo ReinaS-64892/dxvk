@@ -1,6 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <memory>
 #include <vector>
 
@@ -58,6 +62,9 @@ namespace dxvk {
 
     void onMap(D3D11Buffer& buffer, D3D11_MAP type);
     void onUnmap(D3D11Buffer& buffer);
+
+    void captureShader(VkShaderStageFlagBits stage, const Sha1Hash& digest,
+                       const void* bytecode, size_t size);
 
     void releaseSnapshot(size_t bytes) {
       m_snapshotBytes.fetch_sub(bytes, std::memory_order_relaxed);
@@ -138,6 +145,12 @@ namespace dxvk {
     bool m_diagnostics;
     bool m_hideAll = false;
     std::vector<std::array<Sha1Hash, 2>> m_hiddenPairs;
+    std::optional<std::array<Sha1Hash, 2>> m_capturePair;
+    std::string m_capturePath;
+    std::array<std::once_flag, 2> m_captureShaders;
+    std::chrono::steady_clock::time_point m_nextCapture = { };
+    uint32_t m_captureDevice = 0;
+    uint64_t m_captureSamples = 0;
     std::vector<Profile> m_profiles;
     struct ReportedQuad {
       Sha1Hash vs;
@@ -157,7 +170,10 @@ namespace dxvk {
 
     BufferData bufferData(const D3D11Buffer& buffer, uint64_t offset, size_t size) const;
 
-    BufferData mappedGeometry(const D3D11Buffer& buffer) const;
+    BufferData mappedBufferData(const D3D11Buffer& buffer) const;
+
+    void captureConstants(const D3D11ContextState& state);
+    bool writeCapture(const std::string& filename, const void* data, size_t bytes) const;
 
     bool probePositions(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw);
 

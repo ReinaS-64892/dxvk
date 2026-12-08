@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <fstream>
 #include <new>
 #include <string_view>
 #include <utility>
@@ -19,6 +20,9 @@ namespace dxvk {
     constexpr size_t MaxMeshes = 64;
     constexpr size_t MaxProfiles = 32;
     constexpr size_t MaxReportedPairs = 64;
+    constexpr size_t MaxCaptureBufferBytes = 16u << 10;
+    constexpr uint32_t MaxCaptureSamples = 16;
+    std::atomic<uint32_t> g_captureDevice = { 0u };
 
     constexpr std::array<uint32_t, 4> AttributeComponents = { 3, 2, 3, 4 };
     constexpr std::array<uint32_t, 4> AttributeStarts = { 0, 3, 5, 8 };
@@ -39,6 +43,13 @@ namespace dxvk {
 
       hash = Sha1Hash(bytes);
       return true;
+    }
+
+    bool parsePair(std::string_view pair, std::array<Sha1Hash, 2>& hashes) {
+      auto separator = pair.find(',');
+      return separator != pair.npos
+          && parseDigest(pair.substr(0, separator), hashes[0])
+          && parseDigest(pair.substr(separator + 1), hashes[1]);
     }
 
     bool parseUint(std::string_view text, uint32_t& value) {
@@ -109,12 +120,9 @@ namespace dxvk {
     while (!m_hideAll && !hidden.empty()) {
       auto end = hidden.find(';');
       auto pair = hidden.substr(0, end);
-      auto separator = pair.find(',');
       std::array<Sha1Hash, 2> hashes;
 
-      if (separator == pair.npos || m_hiddenPairs.size() >= MaxProfiles
-       || !parseDigest(pair.substr(0, separator), hashes[0])
-       || !parseDigest(pair.substr(separator + 1), hashes[1])) {
+      if (m_hiddenPairs.size() >= MaxProfiles || !parsePair(pair, hashes)) {
         Logger::warn("D3D11 quad subdivision: invalid or excess hide pairs, hiding disabled");
         m_hiddenPairs.clear();
         break;
@@ -126,6 +134,20 @@ namespace dxvk {
 
     if (m_hideAll || !m_hiddenPairs.empty())
       Logger::info("D3D11 quad subdivision: hiding matching position quads for diagnostics");
+
+    if (!options.quadSubdivisionCapture.empty()) {
+      std::array<Sha1Hash, 2> pair;
+
+      if (!parsePair(options.quadSubdivisionCapture, pair) || options.quadSubdivisionCapturePath.empty()) {
+        Logger::warn("D3D11 quad subdivision: capture requires a VS/PS pair and DXVK_QUAD_CAPTURE_PATH");
+      } else {
+        m_capturePair = pair;
+        m_capturePath = options.quadSubdivisionCapturePath;
+        m_captureDevice = g_captureDevice.fetch_add(1, std::memory_order_relaxed);
+        Logger::info(str::format("D3D11 quad subdivision: capturing VS ", pair[0].toString(),
+          ", PS ", pair[1].toString(), " to ", m_capturePath));
+      }
+    }
 
     if (m_subdivisions && m_profiles.empty()) {
       if (m_diagnostics)
@@ -165,7 +187,7 @@ namespace dxvk {
       && desc.ByteWidth <= MaxDefaultGeometryBufferBytes && !(desc.BindFlags & ~ReadOnlyFlags);
     bool geometry = (immutable || diagnosticDefault) && (desc.BindFlags & GeometryFlags);
 
-    if ((constant ? m_profiles.empty() : !geometry) || desc.MiscFlags
+    if ((constant ? (m_profiles.empty() && !m_capturePair) : !geometry) || desc.MiscFlags
      || buffer.m_quadDataExternal.load(std::memory_order_relaxed)) {
       buffer.InvalidateQuadData();
       return;
@@ -216,8 +238,11 @@ namespace dxvk {
     const auto& desc = *buffer.Desc();
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
 
+    bool geometry = (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
+    bool constant = m_capturePair && desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER;
+
     if (m_diagnostics && desc.Usage == D3D11_USAGE_DYNAMIC && !desc.MiscFlags
-     && (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags)
+     && (geometry || constant)
      && (type == D3D11_MAP_WRITE_DISCARD || (type == D3D11_MAP_WRITE_NO_OVERWRITE && previouslyMapped)))
       buffer.m_quadPendingMapEpoch = epoch;
   }
@@ -229,13 +254,14 @@ namespace dxvk {
   }
 
 
-  D3D11QuadSubdivision::BufferData D3D11QuadSubdivision::mappedGeometry(const D3D11Buffer& buffer) const {
+  D3D11QuadSubdivision::BufferData D3D11QuadSubdivision::mappedBufferData(const D3D11Buffer& buffer) const {
     if (!m_diagnostics || buffer.m_quadMappedEpoch != m_bufferEpoch.load(std::memory_order_relaxed)
      || buffer.m_quadDataExternal.load(std::memory_order_relaxed))
       return { };
 
     // This host mapping belongs to the application's current buffer slice.
-    // Only inspect the bytes referenced by the draw, and use them for diagnostics only.
+    // The caller limits reads to input attributes or the diagnostic CB range.
+    // The app may leave bytes unwritten after a discard, so use this for diagnostics only.
     return { static_cast<const uint8_t*>(buffer.GetMapPtr()), buffer.Desc()->ByteWidth };
   }
 
@@ -481,6 +507,82 @@ namespace dxvk {
   }
 
 
+  bool D3D11QuadSubdivision::writeCapture(const std::string& filename, const void* data, size_t bytes) const {
+    auto path = str::topath(str::format(m_capturePath, "/", filename).c_str());
+    std::ofstream output(path.c_str(), std::ios::binary | std::ios::trunc);
+    output.write(static_cast<const char*>(data), bytes);
+    output.close();
+
+    if (!output)
+      Logger::warn(str::format("D3D11 quad subdivision: could not write ", filename));
+
+    return bool(output);
+  }
+
+
+  void D3D11QuadSubdivision::captureShader(
+          VkShaderStageFlagBits stage, const Sha1Hash& digest, const void* bytecode, size_t size) {
+    uint32_t index = stage == VK_SHADER_STAGE_VERTEX_BIT ? 0u : 1u;
+
+    if (!m_capturePair || digest != (*m_capturePair)[index])
+      return;
+
+    std::call_once(m_captureShaders[index], [&] {
+      auto filename = str::format(index == 0 ? "qs-vs-" : "qs-ps-", digest.toString(), ".dxbc");
+
+      if (writeCapture(filename, bytecode, size))
+        Logger::info(str::format("D3D11 quad subdivision: wrote ", filename));
+    });
+  }
+
+
+  void D3D11QuadSubdivision::captureConstants(const D3D11ContextState& state) {
+    if (!m_capturePair || state.vs->quadDigest != (*m_capturePair)[0] || state.ps->quadDigest != (*m_capturePair)[1])
+      return;
+
+    auto now = std::chrono::steady_clock::now();
+
+    if (now < m_nextCapture)
+      return;
+
+    m_nextCapture = now + std::chrono::seconds(1);
+    uint64_t sample = m_captureSamples++;
+
+    const auto& bindings = state.cbv[D3D11ShaderType::eVertex];
+
+    for (uint32_t slot = 0; slot < bindings.maxCount; slot++) {
+      const auto& cb = bindings.buffers[slot];
+
+      if (!cb.buffer || !cb.constantBound)
+        continue;
+
+      uint64_t offset = uint64_t(cb.constantOffset) * 16u;
+      size_t size = std::min(MaxCaptureBufferBytes, size_t(cb.constantBound) * 16u);
+      auto data = bufferData(*cb.buffer.ptr(), offset, size);
+      bool mapped = !data.data;
+
+      if (mapped) {
+        auto buffer = mappedBufferData(*cb.buffer.ptr());
+
+        if (buffer.data && buffer.contains(offset, size))
+          data = { buffer.data + offset, size };
+      }
+
+      if (!data.data) {
+        Logger::info(str::format("D3D11 quad subdivision: capture candidate ", m_counts.candidates,
+          ", VS CB b", slot, ", contents unavailable"));
+        continue;
+      }
+
+      auto filename = str::format("qs-cb-", m_captureDevice, "-", sample % MaxCaptureSamples, "-b", slot, ".bin");
+
+      if (writeCapture(filename, data.data, data.size))
+        Logger::info(str::format("D3D11 quad subdivision: wrote ", filename, " for candidate ", m_counts.candidates,
+          ", sample ", sample, ", first constant ", cb.constantOffset, ", bytes ", data.size, ", mapped ", mapped));
+    }
+  }
+
+
   bool D3D11QuadSubdivision::probePositions(
           const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw) {
     const auto* layout = state.ia.inputLayout.ptr();
@@ -510,10 +612,10 @@ namespace dxvk {
     bool mapped = !vertices.data || !indices.data;
 
     if (!vertices.data)
-      vertices = mappedGeometry(*vb.buffer.ptr());
+      vertices = mappedBufferData(*vb.buffer.ptr());
 
     if (!indices.data)
-      indices = mappedGeometry(*ib.buffer.ptr());
+      indices = mappedBufferData(*ib.buffer.ptr());
 
     if (!vertices.data || !indices.data) {
       count(&Counters::positionUnknown);
@@ -540,6 +642,7 @@ namespace dxvk {
     }
 
     reportQuad(state, position.binding, mapped, true, hide);
+    captureConstants(state);
     return hide;
   }
 
@@ -672,10 +775,10 @@ namespace dxvk {
     bool mapped = !vertices.data || !indices.data;
 
     if (!vertices.data)
-      vertices = mappedGeometry(*vb.buffer.ptr());
+      vertices = mappedBufferData(*vb.buffer.ptr());
 
     if (!indices.data)
-      indices = mappedGeometry(*ib.buffer.ptr());
+      indices = mappedBufferData(*ib.buffer.ptr());
 
     if (!vertices.data || !indices.data) {
       if (m_diagnostics && !m_counts.dataUnknown)

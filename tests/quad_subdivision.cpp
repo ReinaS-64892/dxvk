@@ -74,6 +74,7 @@ struct Vertex {
 };
 
 int main(int argc, char** argv) {
+  bool probeCapture = argc == 2 && !std::strcmp(argv[1], "--probe-capture");
   bool expectHidden = argc == 2 && !std::strcmp(argv[1], "--expect-hidden");
   bool probePosition = expectHidden || (argc == 2 && !std::strcmp(argv[1], "--probe-position"));
   bool probeDynamic = probePosition || (argc == 2 && !std::strcmp(argv[1], "--probe-dynamic"));
@@ -183,7 +184,26 @@ int main(int argc, char** argv) {
     ctx->UpdateSubresource(cb.Get(), 0, nullptr, constants.data(), 0, 0);
   };
 
-  scale(99.9f, 80.0f); draw();
+  if (probeCapture) {
+    auto dynamicDesc = cbDesc;
+    dynamicDesc.Usage = D3D11_USAGE_DYNAMIC;
+    dynamicDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ComPtr<ID3D11Buffer> dynamicCb;
+    check(device->CreateBuffer(&dynamicDesc, nullptr, &dynamicCb), "CreateBuffer dynamic constants");
+
+    matrix[0] = 99.9f;
+    matrix[5] = 80.0f;
+    D3D11_MAPPED_SUBRESOURCE map;
+    check(ctx->Map(dynamicCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map), "Map dynamic constants");
+    std::memcpy(map.pData, constants.data(), sizeof(constants));
+    ctx->Unmap(dynamicCb.Get(), 0);
+    ctx1->VSSetConstantBuffers1(2, 1, dynamicCb.GetAddressOf(), &firstConstant, &constantCount);
+    draw();
+    ctx1->VSSetConstantBuffers1(2, 1, cb.GetAddressOf(), &firstConstant, &constantCount);
+  } else {
+    scale(99.9f, 80.0f); draw();
+  }
+
   scale(100.0f, 80.0f); draw();
   scale(99.9f, 80.0f); draw(); // Original IA bindings restored after replacement.
   scale(100.1f, 80.0f); draw();

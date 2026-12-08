@@ -109,6 +109,8 @@ namespace dxvk {
     bool quadSubdivisionDiagnostics = false;
     std::string quadSubdivisionProfiles;
     std::string quadSubdivisionHide;
+    std::string quadSubdivisionCapture;
+    std::string quadSubdivisionCapturePath;
 
     /// Shader dump path
     std::string shaderDumpPath;

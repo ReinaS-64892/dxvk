@@ -38,8 +38,13 @@ namespace dxvk {
       this->quadSubdivisionDiagnostics = config.getOption<bool>("d3d11.quadSubdivisionDiagnostics", false);
       this->quadSubdivisionProfiles = config.getOption<std::string>("d3d11.quadSubdivisionProfiles", "");
 
-      if (this->quadSubdivisionDiagnostics)
+      if (this->quadSubdivisionDiagnostics) {
         this->quadSubdivisionHide = config.getOption<std::string>("d3d11.quadSubdivisionHide", "");
+        this->quadSubdivisionCapture = config.getOption<std::string>("d3d11.quadSubdivisionCapture", "");
+
+        if (!this->quadSubdivisionCapture.empty())
+          this->quadSubdivisionCapturePath = env::getEnvVar("DXVK_QUAD_CAPTURE_PATH");
+      }
     } else if (subdivisions != "0") {
       Logger::warn("D3D11: quadSubdivision expects 0, 32 or 128");
     }
