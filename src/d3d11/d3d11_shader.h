@@ -249,6 +249,9 @@ namespace dxvk {
       return E_NOINTERFACE;
     }
     
+    Sha1Hash quadDigest = Sha1Digest();
+    Sha1Hash quadSignature = Sha1Digest();
+
     const D3D11CommonShader* GetCommonShader() const {
       return &m_shader;
     }

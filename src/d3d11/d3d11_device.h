@@ -54,7 +54,8 @@ namespace dxvk {
     D3D11Device(
             D3D11DXGIDevice*        pContainer,
             D3D_FEATURE_LEVEL       FeatureLevel,
-            UINT                    FeatureFlags);
+            UINT                    FeatureFlags,
+            bool                    Is11on12);
     
     ~D3D11Device();
     
@@ -455,6 +456,10 @@ namespace dxvk {
       return DxvkCsChunkRef(chunk, &m_csChunkPool);
     }
     
+    D3D11QuadSubdivision* GetQuadSubdivision() const {
+      return m_quadSubdivision.get();
+    }
+
     const D3D11Options* GetOptions() const {
       return &m_d3d11Options;
     }
@@ -492,6 +497,8 @@ namespace dxvk {
     
   private:
     
+    friend class D3D11QuadSubdivision;
+
     D3D11DXGIDevice*                m_container;
 
     D3D_FEATURE_LEVEL               m_featureLevel;
@@ -502,6 +509,8 @@ namespace dxvk {
     
     const DXGIVkFormatTable         m_d3d11Formats;
     const D3D11Options              m_d3d11Options;
+
+    std::unique_ptr<D3D11QuadSubdivision> m_quadSubdivision;
 
     DxvkShaderOptions               m_shaderOptions = { };
 

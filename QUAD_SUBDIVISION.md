@@ -1,0 +1,94 @@
+# DXVK Quad Subdivision 実装設計
+
+## 目的と最初の実装単位
+
+VRChat の海面など、Unity の標準 Quad を巨大化して斜めから見たときに Radeon で報告されているちらつきを軽減する。仮説は、同じ面を小さい三角形に分けるとラスタライズ結果が安定するというもの。原因と効果は実機で未確認。
+
+1. **先に細分化の効果を切り分ける。** Unity の D3D11 シーンに単位 Quad を置き、一つの Renderer のメッシュだけを原形・32×32・128×128で切り替える。まず頂点変形のない材質を使う。重なる面を除き、モデル変換、材質、深度設定、解像度、カメラ軌道を固定する。Radeon の GPU・ドライバ・DXVK 版、距離・視線角・スケールと、ちらつくフレームを記録する。手動細分化で改善しなければ、DXVK 自動置換の有効性は保留する。
+2. **対象 draw を採取し、検出のみで通す。** 再現シーンと対象の海面について、API 呼び出し、IA、VS/PS、CB の更新・結合範囲、深度・色パス、左右眼の描画方式を採取する。Unity 側でスケールと姿勢だけを変えた対照を用意する。GPU キャプチャで分かる最終状態と、D3D11 呼び出しの記録で分かる更新方法を区別する。実物の記録がない間は合成 fixture で検出器と格子生成を進められる。対象の海面にヒットするという判断は記録が揃ってから行う。
+3. **確認した一組の描画経路で置換する。** 下の契約を満たすプロファイルを登録し、元の draw と同じ位置で細分化メッシュを一度描く。Radeon の再現で効果を確認し、対象外理由の件数に基づいて対応範囲を広げる。
+
+## 観察したコードと変更境界
+
+| 調査した版 | 設計に使う事実 |
+| --- | --- |
+| 実装先 DXVK `19ed75f1` | `src/d3d11/d3d11_context.cpp` の DrawIndexed / DrawIndexedInstanced は BatchDrawIndexed に合流する。同関数は dirty binding を適用し、直前と同型の draw を CS chunk に追記する。入力 semantic の照合は `d3d11_device.cpp` の CreateInputLayout、元 DXBC の取得は `d3d11_shader.cpp` が入口。 |
+| `/home/reina/old/qvfr/dxvk` の `2b7d9cdc` | `src/dxvk/dxvk_shader_ir.cpp` は Position 出力を識別する。`dxvk_qvfr_render.cpp` の final pre-raster stage に関するコメントと処理では、元の clip position を維持し viewport/scissor で写像する。この経路からモデル→ワールドの行列スロットは得られない。 |
+| `/home/reina/dfr/dxvk` の `54010d54` | `git diff --name-only 0cfe0898...54010d54` では dxvk_context、graphics、shader、cmdlist、framebuffer、device_info、Vulkan loader、VRS 関連ファイル等に差分がある。D3D11 配下はこの差分の外にある。 |
+
+検出・格子・キャッシュは新規の `src/d3d11/d3d11_quad_subdivision.{h,cpp}` にまとめる。既存コードの接点は D3D11 の draw、設定、必要なリソース情報と更新通知、同ディレクトリの meson.build に絞る。共有バックエンドの改造、シェーダー書き換え、新規 Vulkan 機能は要求しない。マージ前に両ブランチの merge-base から変更ファイルを再比較し、統合ビルドで QS と DFR の各 on/off を組み合わせて両眼と VRS の動作を確認する。
+
+## どの draw を置換するか
+
+設定案は `d3d11.quadSubdivision = 0|32|128`。0 が既定、値は一辺の分割数。不正値は無効として初期化時に一度だけ記録する。初版は明示的に有効にした D3D11 immediate context の直接 indexed triangle list を扱う。デスクトップ・眼ごとに draw を発行する VR 描画から始める。instanceCount=1、firstInstance=0、per-instance 入力なしを要求する。single-pass instanced stereo の二眼 draw、indirect、deferred、結合メッシュに埋まった大きな draw は初版の対象外。対象 VRChat シーンがこの範囲外なら診断でそれを示し、実機対応完了とはしない。
+
+**形状の証拠。** indexCount=6 は候補の入口。IB の bind offset と firstIndex、16/32-bit index、符号付き baseVertex、各 VB の bind offset・stride・element offset を適用し、全読取範囲をオーバーフロー検査する。参照先がちょうど四頂点、非退化な二三角形、共有辺が対角線で逆向き、外周の winding が一貫していることを確認する。POSITION0 がローカル XY の (±0.5, ±0.5, 0) の四隅に一対一対応することを検査する（float32 の初期絶対許容差 1e-5）。UV0 はキャプチャで確認した単位正方形の対応、使用する法線・接線は確認した一定値とする。頂点番号、バッファ全長、三角形の列挙順は固定しない。D3D11 が確認できるのはプリミティブとの形状一致まで。シェーダーと変換の条件も必須とする。
+
+**変換の証拠。** 初版は採取した VS バイトコードの完全一致をキーに、検証済みの ObjectToWorld の CB slot、変数の byte offset、行列の格納順と乗算規約を登録する。DXBC reflection に unity_ObjectToWorld が残る場合は型・サイズ・bind point を調査の出発点とする。名前が消えている場合は VS の POSITION から clip 出力までの積を追い、スケール・平行移動・回転を個別に変えたダンプでワールド変換の中間値を照合する。登録用の実値は実測してから加える。MVP しか得られない VS、動的添字、別インスタンス用の行列、意味が曖昧な四連続レジスタは unknown とする。FOV や眼の変更で推定スケールが変わるプロファイルは棄却する。
+
+draw ごとに VS の現在の binding と範囲を解決する。CB の先頭は firstConstant × 16 bytes。そこに変数 offset を加え、必要な行列全体が有効範囲内か確認する。数学上の列ベクトル規約に変換した有限なアフィン行列 M に対し、四隅の二辺の方向 ex=(1,0,0,0)、ey=(0,1,0,0) を変換する。**max(length((M ex).xyz), length((M ey).xyz)) ≥ 100** を採用する。面内片軸だけ100倍でも対象。回転、負スケール、親の非一様スケールに対応し、平行移動と法線方向だけの拡大を除外する。面積ゼロの変換は除外する。[D3D11.1 の CB 範囲の単位](https://learn.microsoft.com/en-us/windows/win32/api/d3d11_1/nf-d3d11_1-id3d11devicecontext1-vssetconstantbuffers1)
+
+**描画の意味。** 初版のプロファイルは VS と PS の組で承認する。位置と補間される varying が元の各三角形上でアフィンであること、定数属性が一定であることを命令列または対応ソースで確認する。頂点波変形、頂点テクスチャ参照、頂点ごとの非線形な照明や霧、SV_VertexID・SV_PrimitiveID 依存、UAV 副作用は対象外。海面の波が PS の法線・UV アニメーションだけなら候補になる。HS/DS/GS、stream output、wireframe、対象 draw を含む pipeline statistics query も除外する。深度 prepass と色パスで共有する面は両パスを採取し、深度比較による欠けがない組を承認する。
+
+## バッファ内容と差し替えの寿命
+
+- 初版のジオメトリは生成時の CPU 初期データを持つ immutable VB/IB に限定する。プロファイルに必要な入力 layout の semantic、slot、format、offset を CreateInputLayout 時に正規化して保持する。最初は使用属性が float32 の単一 per-vertex stream を扱い、他の形式は対象外理由を数える。元データの保持にはデバイス単位のバイト上限を設け、上限超過は元 draw に戻す。
+- CB は対象 capture が使う CPU 更新経路を一つずつ実装する。初期データ・UpdateSubresource 系なら入力から所有コピーを取り、部分更新は byte 範囲単位で既知状態を合わせる。dynamic WRITE_DISCARD が必要なら Map 成功時に世代を更新し、有効な Map ポインタの寿命内で必要範囲を Unmap 時に採取する。書き込まれた範囲を保証できない更新は unknown。現行の immediate Unmap は通常 buffer を処理しないため、追跡対象専用の経路が必要になる。write-combined メモリ読み出しのコストも計測する。
+- GPU copy、追跡できない更新、discard、共有・外部アクセス、deferred command list の再生で古い値を採用しない。初版は共有資源を除外し、再生など書き込み先を列挙できない境界で可変 CB の既知状態を一括失効させてよい。次の完全な既知更新で復帰する。draw は API 順序上の世代と binding から判定を確定し、CS 実行時に CPU ポインタを参照しない。GPU readback や draw ごとの同期は行わない。
+- 元の二三角形をそれぞれ N 段の重心格子で分割する。共有対角線の頂点は同じ整数格子キーで一度だけ生成し、各子の winding と親の対角線を保持する。位置・UV・対応する可変 float 属性は親の三頂点から線形補間し、一定属性は元ビットを複製する。元 layout/stride で VB を作り、IB は R16_UINT。N=32 は 1,089 頂点・2,048 三角形・6,144 indices、N=128 は 16,641 頂点・32,768 三角形・98,304 indices。後者も最大 index は16 bitに収まる。
+- デバイス所有の有限キャッシュで、元四頂点の使用属性・layout/stride・順序付き三角形・N が同一の格子を再利用する。キーは内容を直接比較する。行列値は格子のキーから外す。上限超過・割当失敗で部分的な bind を残さない。アップロードは DXVK 既存の初期化経路、実行中の寿命は所有参照と通常のコマンドリスト資源追跡に委ねる。
+- BatchDrawIndexed で dirty binding 適用後、既存バッチへの追記前に候補を分岐する。全判定と確保が成功した場合に限り、独立した EmitCs に置換 VB/IB と元の slice/stride/index type の所有参照を捕捉する。同じコマンド内で一時 bind → drawIndexed（firstIndex=0、vertexOffset=0）→ 元の binding を復元する。D3D11 側の IA state に書き戻さず、前後の draw が置換をまたいでバッチ化されないことを確認する。対象外または失敗時は既存経路で元の draw を一回だけ発行する。
+
+## 合否と引き継ぎ
+
+| 確認項目 | 合格条件 |
+| --- | --- |
+| 検出 | 99.9/100/100.1 倍で対象が境界どおりに変わる。回転・鏡映・片軸拡大・法線のみ拡大、CB range offset、負の baseVertex、別対角線も確認。fullscreen quad、別 VS、部分更新後の未知行列、壊れた index は置換ゼロ。 |
+| 格子と状態 | 32/128 で上記の頂点・index 数、全 index 範囲、巻き順、対角線上の UV 連続性を検査。通常→置換→通常を IA の再 bind なしで連続発行し、最後の draw、深度、カリング、左右眼の UV が基準と一致する。 |
+| 実機 | 同じカメラ運動を記録し、元・手動格子・DXVK 格子を比較する。ちらつく画素や欠落フレームを海面領域で数え、静止時の輪郭と深度も比較。対象 draw の置換、手動格子と同傾向の改善、対象外部分の表示を確認する。 |
+| 費用 | 同一シーンで無効・32・128 の CPU/GPU フレーム時間（中央値と p95）、置換数、キャッシュ使用量、初回生成時間を記録。無効時は追跡・生成ゼロ。128 は32の16倍の三角形を発行するため別々に評価する。 |
+
+診断は明示的に有効化した集計で candidate、quad 一致、VS/PS 不一致、行列不明、倍率不足、未対応入力・状態、置換数を分ける。実機記録には設定、shader 識別子、照合した CB 範囲、倍率、分割数を添える。この設計時点では対象 VRChat draw の採取、Radeon での比較、DFR との統合実行は未実施。Sol の最初の成果物は再現条件と検出結果であり、その結果から本番対象のプロファイルを決める。
+
+## 初版の設定と検証方法
+
+既定は無効。VRChat で候補だけを見る場合は次の設定を使う。ログを有効にすると、形状が一致した VS/PS の元 DXBC 全体の SHA-1 と候補集計が出る。集計は候補4,096件ごととデバイス破棄時に出る。`instanced` は複数インスタンスまたは firstInstance 非ゼロ、`geometry_unknown` は初期データを確認できなかった VB/IB を含む。
+
+```ini
+d3d11.quadSubdivision = 32
+d3d11.quadSubdivisionDiagnostics = True
+```
+
+置換には、確認済みの組を `d3d11.quadSubdivisionProfiles` に登録する。各組は `VS_SHA1,PS_SHA1,CB_SLOT,MATRIX_BYTE_OFFSET,rows` の形式。番号とオフセットは10進数で、行列のオフセットは結合範囲内の16バイト境界。通常の列ベクトル規約で表した行列がメモリ上で行ごとに並ぶなら `rows`、列ごとなら `columns`。複数の組はセミコロンで連結する。VRChat 用の組は実 draw のキャプチャとシェーダー検証を行ってから登録する。フラット補間や noperspective 補間で値が変化する varying も承認対象から外す。
+
+ジオメトリは初期データ付きの immutable VB/IB、単一の float32 ストリーム、POSITION0 と UV0 が必須。NORMAL0・TANGENT0 は使用する場合に一定であることを確認する。CB は初期データと CPU 側の UpdateSubresource 系を追跡し、重なる部分更新や隣接する部分更新を一つの既知範囲として保持する。離れた更新範囲は直近の範囲を採用する。Map 書き込みや GPU copy の後はその範囲を失効させ、deferred command list の再生時は可変 CB の世代を進める。CPU スナップショットはデバイスあたり32 MiB、分割メッシュは最大64件かつ64 MiB。
+
+`tests/quad_subdivision.cpp` はウィンドウを作らずに Wine または Windows 上の D3D11 で実行できる。Windows x64 DLL をビルドする場合は、リポジトリ直下で次を実行する。
+
+```sh
+git submodule update --init --recursive
+meson setup build-qs --cross-file build-win64.txt --buildtype=release
+ninja -C build-qs src/d3d11/d3d11.dll src/dxgi/dxgi.dll
+x86_64-w64-mingw32-g++ -std=c++17 -O2 -static tests/quad_subdivision.cpp \
+  -o build-qs/quad_subdivision.exe -ld3d11 -ld3dcompiler
+```
+
+EXE と DLL 2本を同じディレクトリに置く。先に `wine ./quad_subdivision.exe --dump-shaders` を実行し、`sha1sum quad_vs.dxbc quad_ps.dxbc` の値をプロファイルに使う。CB スロットとレイアウトは `2,16,rows`。設定を0・32・128に切り替え、`WINEDLLOVERRIDES='d3d11,dxgi=n' wine ./quad_subdivision.exe` を実行する。中心ピクセルの色と、pipeline statistics query 内で三角形が2枚のままであることを検査する。対象 draw は11件、置換は4件が期待値。
+
+## Steam での VRChat 診断
+
+GE-Proton11-12 の x64 `d3d11.dll` と `dxgi.dll` を同じ QS ビルドの DLL に差し替える。Steam のツール ID と表示名は `GE-Proton-QS` とし、GE の `version` を保持する。ワークスペース直下の `GE-Proton-QS` には診断用 `qs-diagnostics.conf` と、差し替えた DLL の SHA-256 を含む `qs-build.json` が入る。
+
+Steam を終了してからツールへのリンクを作り、Steam の再起動後に VRChat の互換性ツールとして `GE-Proton-QS` を選ぶ。
+
+```sh
+ln -s /home/reina/dxvk-qs/GE-Proton-QS ~/.steam/root/compatibilitytools.d/GE-Proton-QS
+```
+
+VRChat の起動オプションで診断を有効にする。Wine 上の Windows パスとして `Z:/` を使う。
+
+```sh
+DXVK_CONFIG_FILE=Z:/home/reina/dxvk-qs/GE-Proton-QS/qs-diagnostics.conf DXVK_LOG_LEVEL=info DXVK_LOG_PATH=Z:/home/reina/dxvk-qs/GE-Proton-QS/logs %command%
+```
+
+対象の海面を表示した後、VRChat を通常終了する。ログの `D3D11 quad subdivision` 行で候補数と対象外理由を確認する。初回の診断設定ではプロファイルが空なので、置換数の期待値は0。プレイヤーの描画方式、メッシュと行列の配置、DXBC を照合できた組を登録してから32と128を比較する。

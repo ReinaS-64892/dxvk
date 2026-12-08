@@ -8,6 +8,7 @@
 #include "d3d11_device_child.h"
 #include "d3d11_interfaces.h"
 #include "d3d11_on_12.h"
+#include "d3d11_quad_subdivision.h"
 #include "d3d11_resource.h"
 
 namespace dxvk {
@@ -170,6 +171,14 @@ namespace dxvk {
       return m_mapPtr;
     }
 
+    void InvalidateQuadData() {
+      m_quadKnownEnd = 0;
+    }
+
+    void ExposeQuadData() {
+      m_quadDataExternal.store(true, std::memory_order_relaxed);
+    }
+
     D3D10Buffer* GetD3D10Iface() {
       return &m_d3d10;
     }
@@ -221,6 +230,14 @@ namespace dxvk {
 
   private:
     
+    friend class D3D11QuadSubdivision;
+
+    std::unique_ptr<uint8_t[]>     m_quadData;
+    uint64_t                      m_quadDataEpoch = 0;
+    uint32_t                      m_quadKnownBegin = 0;
+    uint32_t                      m_quadKnownEnd = 0;
+    std::atomic<bool>             m_quadDataExternal = { false };
+
     D3D11_BUFFER_DESC             m_desc;
     D3D11_ON_12_RESOURCE_INFO     m_11on12;
     D3D11_COMMON_BUFFER_MAP_MODE  m_mapMode;

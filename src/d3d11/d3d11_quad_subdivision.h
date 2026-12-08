@@ -1,0 +1,144 @@
+#pragma once
+
+#include <atomic>
+#include <memory>
+#include <vector>
+
+#include "../dxvk/dxvk_buffer.h"
+#include "../util/sha1/sha1_util.h"
+
+namespace dxvk {
+
+  class D3D11Buffer;
+  class D3D11Device;
+  struct D3D11Options;
+  struct D3D11ContextState;
+
+  enum class D3D11QuadAttribute : uint8_t {
+    Unsupported,
+    Position,
+    Texcoord,
+    Normal,
+    Tangent,
+  };
+
+  class D3D11QuadSubdivision {
+
+  public:
+
+    struct Mesh {
+      DxvkBufferSlice vertices;
+      DxvkBufferSlice indices;
+      uint32_t indexCount = 0;
+      uint32_t slot = 0;
+    };
+
+    D3D11QuadSubdivision(const D3D11Options& options);
+    ~D3D11QuadSubdivision();
+
+    bool enabled() const {
+      return m_subdivisions && (m_diagnostics || !m_profiles.empty());
+    }
+
+    void updateBuffer(D3D11Buffer& buffer, size_t offset, size_t size,
+                      const void* data, bool discard);
+
+    void invalidateConstants() {
+      m_constantEpoch.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void releaseSnapshot(size_t bytes) {
+      m_snapshotBytes.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+
+    Mesh prepareDraw(D3D11Device& device, const D3D11ContextState& state,
+                     const VkDrawIndexedIndirectCommand& draw, bool statisticsActive);
+
+  private:
+
+    struct Profile {
+      Sha1Hash vs;
+      Sha1Hash ps;
+      uint32_t slot = 0;
+      uint32_t byteOffset = 0;
+      bool columnStorage = false;
+    };
+
+    struct BufferData {
+      const uint8_t* data = nullptr;
+      size_t size = 0;
+
+      bool contains(uint64_t offset, size_t length) const {
+        return offset <= size && length <= size - offset;
+      }
+    };
+
+    struct Attribute {
+      uint32_t offset = 0;
+      uint32_t components = 0;
+
+      bool operator == (const Attribute& other) const {
+        return offset == other.offset && components == other.components;
+      }
+    };
+
+    struct Quad {
+      uint32_t stride = 0;
+      std::array<Attribute, 4> attributes = { };
+      std::array<std::array<uint32_t, 12>, 4> values = { };
+      std::array<uint8_t, 6> corners = { };
+
+      bool operator == (const Quad& other) const {
+        return stride == other.stride && attributes == other.attributes
+            && values == other.values && corners == other.corners;
+      }
+    };
+
+    struct CachedMesh {
+      Quad quad;
+      Mesh mesh;
+    };
+
+    struct Counters {
+      uint64_t candidates = 0;
+      uint64_t unsupported = 0;
+      uint64_t instanced = 0;
+      uint64_t dataUnknown = 0;
+      uint64_t shapeMismatch = 0;
+      uint64_t quads = 0;
+      uint64_t profileMismatch = 0;
+      uint64_t matrixUnknown = 0;
+      uint64_t belowThreshold = 0;
+      uint64_t meshUnavailable = 0;
+      uint64_t replaced = 0;
+    };
+
+    uint32_t m_subdivisions;
+    bool m_diagnostics;
+    std::vector<Profile> m_profiles;
+    std::vector<std::array<Sha1Hash, 2>> m_reportedPairs;
+    std::atomic<size_t> m_snapshotBytes = { 0u };
+    std::atomic<uint64_t> m_constantEpoch = { 1u };
+    std::vector<CachedMesh> m_meshes;
+    size_t m_meshBytes = 0;
+    Counters m_counts;
+
+    bool reserveSnapshot(size_t bytes);
+
+    BufferData bufferData(const D3D11Buffer& buffer, uint64_t offset, size_t size) const;
+
+    static bool readQuad(Quad& quad,
+                         BufferData vertices, uint32_t vertexOffset,
+                         BufferData indices, uint32_t indexOffset,
+                         uint32_t indexSize, const VkDrawIndexedIndirectCommand& draw);
+
+    static double worldScale(const float (&matrix)[16], bool columnStorage);
+
+    Mesh getMesh(D3D11Device& device, const Quad& quad);
+
+    void count(uint64_t Counters::*counter);
+    void logSummary() const;
+
+  };
+
+}

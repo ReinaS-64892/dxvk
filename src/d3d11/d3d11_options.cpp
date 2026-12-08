@@ -31,6 +31,16 @@ namespace dxvk {
     this->disableDirectImageMapping = config.getOption<bool>("d3d11.disableDirectImageMapping", false);
     this->ignoreExplicitFlush   = config.getOption<bool>("d3d11.ignoreExplicitFlush", false);
 
+    auto subdivisions = config.getOption<std::string>("d3d11.quadSubdivision", "0");
+
+    if (subdivisions == "32" || subdivisions == "128") {
+      this->quadSubdivision = subdivisions == "32" ? 32u : 128u;
+      this->quadSubdivisionDiagnostics = config.getOption<bool>("d3d11.quadSubdivisionDiagnostics", false);
+      this->quadSubdivisionProfiles = config.getOption<std::string>("d3d11.quadSubdivisionProfiles", "");
+    } else if (subdivisions != "0") {
+      Logger::warn("D3D11: quadSubdivision expects 0, 32 or 128");
+    }
+
     // Clamp LOD bias so that people don't abuse this in unintended ways
     this->samplerLodBias = dxvk::fclamp(this->samplerLodBias, -2.0f, 1.0f);
 

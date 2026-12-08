@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <cctype>
+#include <string_view>
 #include <cstring>
 
 #include <dxbc/dxbc_container.h>
@@ -42,7 +44,8 @@ namespace dxvk {
   D3D11Device::D3D11Device(
           D3D11DXGIDevice*    pContainer,
           D3D_FEATURE_LEVEL   FeatureLevel,
-          UINT                FeatureFlags)
+          UINT                FeatureFlags,
+          bool                Is11on12)
   : m_container         (pContainer),
     m_featureLevel      (FeatureLevel),
     m_featureFlags      (FeatureFlags),
@@ -56,6 +59,13 @@ namespace dxvk {
     // This option might lead to long-running submissions
     if (m_d3d11Options.reproducibleCommandStream)
       m_dxvkDevice->setSubmissionTimeout(-1ull);
+
+    if (m_d3d11Options.quadSubdivision && !Is11on12) {
+      auto subdivision = std::make_unique<D3D11QuadSubdivision>(m_d3d11Options);
+
+      if (subdivision->enabled())
+        m_quadSubdivision = std::move(subdivision);
+    }
 
     m_initializer = new D3D11Initializer(this);
     m_context     = new D3D11ImmediateContext(this, m_dxvkDevice);
@@ -112,6 +122,9 @@ namespace dxvk {
 
       if (!(desc.MiscFlags & D3D11_RESOURCE_MISC_TILE_POOL))
         m_initializer->InitBuffer(buffer.ptr(), pInitialData);
+
+      if (m_quadSubdivision && pInitialData && pInitialData->pSysMem)
+        m_quadSubdivision->updateBuffer(*buffer.ptr(), 0, desc.ByteWidth, pInitialData->pSysMem, false);
 
       *ppBuffer = buffer.ref();
       return S_OK;
@@ -684,7 +697,7 @@ namespace dxvk {
       if (!isgnChunk)
         return E_INVALIDARG;
 
-      dxbc_spv::dxbc::Signature inputSignature(std::move(isgnChunk));
+      dxbc_spv::dxbc::Signature inputSignature(isgnChunk);
 
       uint32_t attrMask = 0;
       uint32_t bindMask = 0;
@@ -776,10 +789,41 @@ namespace dxvk {
       if (!ppInputLayout)
         return S_FALSE;
 
-      *ppInputLayout = ref(
-        new D3D11InputLayout(this,
-          attrCount, attrList.data(),
-          bindCount, bindList.data()));
+      auto layout = new D3D11InputLayout(this,
+        attrCount, attrList.data(), bindCount, bindList.data());
+
+      if (m_quadSubdivision) {
+        layout->quadSignature = Sha1Hash::compute(isgnChunk.getData(0), isgnChunk.getSize());
+
+        uint32_t attribute = 0;
+
+        for (uint32_t i : bit::BitMask(attrMask)) {
+          const auto& element = pInputElementDescs[i];
+          std::string_view semantic = element.SemanticName;
+          auto matches = [&] (std::string_view name) {
+            return std::equal(semantic.begin(), semantic.end(), name.begin(), name.end(), [] (char a, char b) {
+              return std::toupper(static_cast<unsigned char>(a)) == b;
+            });
+          };
+
+          auto type = D3D11QuadAttribute::Unsupported;
+
+          if (!element.SemanticIndex) {
+            if (matches("POSITION") && element.Format == DXGI_FORMAT_R32G32B32_FLOAT)
+              type = D3D11QuadAttribute::Position;
+            else if (matches("TEXCOORD") && element.Format == DXGI_FORMAT_R32G32_FLOAT)
+              type = D3D11QuadAttribute::Texcoord;
+            else if (matches("NORMAL") && element.Format == DXGI_FORMAT_R32G32B32_FLOAT)
+              type = D3D11QuadAttribute::Normal;
+            else if (matches("TANGENT") && element.Format == DXGI_FORMAT_R32G32B32A32_FLOAT)
+              type = D3D11QuadAttribute::Tangent;
+          }
+
+          layout->quadAttributes[attribute++] = type;
+        }
+      }
+
+      *ppInputLayout = ref(layout);
       return S_OK;
     } catch (const DxvkError& e) {
       Logger::err(e.message());
@@ -809,7 +853,19 @@ namespace dxvk {
     if (!ppVertexShader)
       return S_FALSE;
     
-    *ppVertexShader = ref(new D3D11VertexShader(this, module));
+    auto shader = new D3D11VertexShader(this, module);
+
+    if (m_quadSubdivision) {
+      dxbc_spv::dxbc::Container container(pShaderBytecode, BytecodeLength);
+      auto signature = container.getInputSignatureChunk();
+
+      if (signature && signature.getSize())
+        shader->quadSignature = Sha1Hash::compute(signature.getData(0), signature.getSize());
+
+      shader->quadDigest = Sha1Hash::compute(pShaderBytecode, BytecodeLength);
+    }
+
+    *ppVertexShader = ref(shader);
     return S_OK;
   }
   
@@ -939,7 +995,12 @@ namespace dxvk {
     if (!ppPixelShader)
       return S_FALSE;
     
-    *ppPixelShader = ref(new D3D11PixelShader(this, module));
+    auto shader = new D3D11PixelShader(this, module);
+
+    if (m_quadSubdivision)
+      shader->quadDigest = Sha1Hash::compute(pShaderBytecode, BytecodeLength);
+
+    *ppPixelShader = ref(shader);
     return S_OK;
   }
   
@@ -3079,7 +3140,12 @@ namespace dxvk {
       *gpuVAStart = imageViewAddressProperties.deviceAddress;
       *gpuVASize = imageViewAddressProperties.size;
     } else if (resourceDesc.Dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
-      Rc<DxvkBuffer> dxvkBuffer = GetCommonBuffer(pResource)->GetBuffer();
+      auto buffer = GetCommonBuffer(pResource);
+      Rc<DxvkBuffer> dxvkBuffer = buffer->GetBuffer();
+
+      if (m_device->GetQuadSubdivision())
+        buffer->ExposeQuadData();
+
       LockBuffer(dxvkBuffer);
 
       *gpuVAStart = dxvkBuffer->getSliceInfo().gpuAddress;
@@ -3782,7 +3848,7 @@ namespace dxvk {
     m_dxvkInstance  (pDxvkInstance),
     m_dxvkAdapter   (pDxvkAdapter),
     m_dxvkDevice    (pDxvkDevice),
-    m_d3d11Device   (this, FeatureLevel, FeatureFlags),
+    m_d3d11Device   (this, FeatureLevel, FeatureFlags, pD3D12Device != nullptr),
     m_d3d11DeviceExt(this, &m_d3d11Device),
     m_d3d11Interop  (this, &m_d3d11Device),
     m_d3d11Video    (this, &m_d3d11Device),

@@ -105,6 +105,10 @@ namespace dxvk {
     /// Whether to ignore all calls to Flush() without signal
     bool ignoreExplicitFlush = false;
 
+    uint32_t quadSubdivision = 0;
+    bool quadSubdivisionDiagnostics = false;
+    std::string quadSubdivisionProfiles;
+
     /// Shader dump path
     std::string shaderDumpPath;
   };

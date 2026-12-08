@@ -433,6 +433,11 @@ namespace dxvk {
     if (counterView == nullptr)
       return;
 
+    if constexpr (!IsDeferred) {
+      if (unlikely(m_parent->GetQuadSubdivision()))
+        buf->InvalidateQuadData();
+    }
+
     AddCost(GpuCostEstimate::Transfer);
 
     EmitCs([
@@ -2757,6 +2762,11 @@ namespace dxvk {
 
     auto buffer = static_cast<D3D11Buffer*>(pBuffer);
 
+    if constexpr (!IsDeferred) {
+      if (unlikely(m_parent->GetQuadSubdivision()) && !(Flags & D3D11_TILE_COPY_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE))
+        buffer->InvalidateQuadData();
+    }
+
     // Get buffer slice and just forward the call
     VkDeviceSize bufferSize = pTileRegionSize->NumTiles * SparseMemoryPageSize;
 
@@ -3585,6 +3595,36 @@ namespace dxvk {
     if (unlikely(HasDirtyGraphicsBindings()))
       ApplyDirtyGraphicsBindings();
 
+    if constexpr (!IsDeferred) {
+      if (auto* subdivision = m_parent->GetQuadSubdivision()) {
+        auto mesh = subdivision->prepareDraw(*m_parent, m_state, draw, m_quadStatisticsQueries != 0u);
+
+        if (mesh.indexCount) {
+          const auto& vb = m_state.ia.vertexBuffers[mesh.slot];
+          const auto& ib = m_state.ia.indexBuffer;
+
+          EmitCs([
+            cMesh = std::move(mesh),
+            cVertex = vb.buffer->GetBufferSlice(vb.offset),
+            cIndex = ib.buffer->GetBufferSlice(ib.offset),
+            cStride = vb.stride,
+            cIndexType = ib.format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32
+          ] (DxvkContext* ctx) mutable {
+            ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cMesh.vertices), cStride);
+            ctx->bindIndexBuffer(Forwarder::move(cMesh.indices), VK_INDEX_TYPE_UINT16);
+
+            VkDrawIndexedIndirectCommand replacement = { cMesh.indexCount, 1u, 0u, 0, 0u };
+            ctx->drawIndexed(1u, &replacement);
+
+            ctx->bindIndexBuffer(Forwarder::move(cIndex), cIndexType);
+            ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cVertex), cStride);
+          });
+
+          return;
+        }
+      }
+    }
+
     // Batch consecutive draws if there are no state changes
     if (m_csDataType == D3D11CmdType::DrawIndexed) {
       auto* drawInfo = m_csChunk->pushData(m_csData, 1u);
@@ -4223,6 +4263,11 @@ namespace dxvk {
     if (SrcOffset >= srcLength || DstOffset >= dstLength || !ByteCount)
       return;
 
+    if constexpr (!IsDeferred) {
+      if (unlikely(m_parent->GetQuadSubdivision()))
+        pDstBuffer->InvalidateQuadData();
+    }
+
     AddCost(GpuCostEstimate::Transfer);
 
     ByteCount = std::min(dstLength - DstOffset, ByteCount);
@@ -4686,6 +4731,11 @@ namespace dxvk {
   void D3D11CommonContext<ContextType>::DiscardBuffer(
           ID3D11Resource*                   pResource) {
     auto buffer = static_cast<D3D11Buffer*>(pResource);
+
+    if constexpr (!IsDeferred) {
+      if (unlikely(m_parent->GetQuadSubdivision()))
+        buffer->InvalidateQuadData();
+    }
 
     if (buffer->GetMapMode() != D3D11_COMMON_BUFFER_MAP_MODE_NONE) {
       D3D11_MAPPED_SUBRESOURCE sr;
@@ -5811,6 +5861,18 @@ namespace dxvk {
     if (likely(resourceType == D3D11_RESOURCE_DIMENSION_BUFFER)) {
       const auto bufferResource = static_cast<D3D11Buffer*>(pDstResource);
       uint64_t bufferSize = bufferResource->Desc()->ByteWidth;
+
+      if constexpr (!IsDeferred) {
+        if (auto* subdivision = m_parent->GetQuadSubdivision()) {
+          uint64_t offset = pDstBox ? pDstBox->left : 0u;
+          uint64_t end = pDstBox ? pDstBox->right : bufferSize;
+
+          if (DstSubresource || bufferResource->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER)
+            bufferResource->InvalidateQuadData();
+          else if (offset < end && end <= bufferSize)
+            subdivision->updateBuffer(*bufferResource, offset, end - offset, pSrcData, CopyFlags & D3D11_COPY_DISCARD);
+        }
+      }
 
       // Provide a fast path for mapped buffer updates since some
       // games use UpdateSubresource to update constant buffers.

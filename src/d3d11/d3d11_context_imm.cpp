@@ -125,6 +125,14 @@ namespace dxvk {
     if (unlikely(!query->DoBegin()))
       return;
 
+    if (unlikely(m_parent->GetQuadSubdivision())) {
+      D3D11_QUERY_DESC desc;
+      query->GetDesc(&desc);
+
+      if (desc.Query == D3D11_QUERY_PIPELINE_STATISTICS)
+        m_quadStatisticsQueries++;
+    }
+
     EmitCs([cQuery = Com<D3D11Query, false>(query)]
     (DxvkContext* ctx) {
       cQuery->Begin(ctx);
@@ -140,7 +148,17 @@ namespace dxvk {
     
     auto query = static_cast<D3D11Query*>(pAsync);
 
-    if (unlikely(!query->DoEnd())) {
+    bool wasBegun = query->DoEnd();
+
+    if (m_quadStatisticsQueries && wasBegun) {
+      D3D11_QUERY_DESC desc;
+      query->GetDesc(&desc);
+
+      if (desc.Query == D3D11_QUERY_PIPELINE_STATISTICS)
+        m_quadStatisticsQueries--;
+    }
+
+    if (unlikely(!wasBegun)) {
       EmitCs([cQuery = Com<D3D11Query, false>(query)]
       (DxvkContext* ctx) {
         cQuery->Begin(ctx);
@@ -231,6 +249,9 @@ namespace dxvk {
 
     auto commandList = static_cast<D3D11CommandList*>(pCommandList);
 
+    if (auto* subdivision = m_parent->GetQuadSubdivision())
+      subdivision->invalidateConstants();
+
     // Reset dirty binding tracking before submitting any CS chunks.
     // This is needed so that any submission that might occur during
     // this call does not disrupt bindings set by the deferred context.
@@ -298,9 +319,13 @@ namespace dxvk {
     pResource->GetType(&resourceDim);
 
     if (likely(resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER)) {
-      return MapBuffer(
-        static_cast<D3D11Buffer*>(pResource),
-        MapType, MapFlags, pMappedResource);
+      auto buffer = static_cast<D3D11Buffer*>(pResource);
+      HRESULT hr = MapBuffer(buffer, MapType, MapFlags, pMappedResource);
+
+      if (unlikely(m_parent->GetQuadSubdivision()) && SUCCEEDED(hr) && MapType != D3D11_MAP_READ)
+        buffer->InvalidateQuadData();
+
+      return hr;
     } else {
       return MapImage(GetCommonTexture(pResource),
         Subresource, MapType, MapFlags, pMappedResource);

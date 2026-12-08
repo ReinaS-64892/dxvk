@@ -788,6 +788,7 @@ namespace dxvk {
     Rc<DxvkDevice>              m_device;
 
     D3D11ContextState           m_state;
+    uint32_t                    m_quadStatisticsQueries = 0u;
     UINT                        m_flags;
 
     DxvkStagingBuffer           m_staging;

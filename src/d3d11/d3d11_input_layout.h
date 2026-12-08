@@ -1,6 +1,7 @@
 #pragma once
 
 #include "d3d11_device_child.h"
+#include "d3d11_quad_subdivision.h"
 
 #include "../d3d10/d3d10_input_layout.h"
 
@@ -36,6 +37,9 @@ namespace dxvk {
     DxvkVertexInput GetInput(uint32_t Index) const {
       return m_inputs[Index];
     }
+
+    Sha1Hash quadSignature = Sha1Digest();
+    std::array<D3D11QuadAttribute, MaxNumVertexAttributes> quadAttributes = { };
 
     bool Compare(
       const D3D11InputLayout*     pOther) const;

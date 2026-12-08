@@ -125,6 +125,9 @@ namespace dxvk {
   
   
   D3D11Buffer::~D3D11Buffer() {
+    if (m_quadData)
+      m_parent->GetQuadSubdivision()->releaseSnapshot(m_desc.ByteWidth);
+
     if (m_desc.CPUAccessFlags && m_11on12.Resource != nullptr)
       m_11on12.Resource->Unmap(0, nullptr);
   }
@@ -463,6 +466,9 @@ namespace dxvk {
       // to be able to relocate those at all costs
       if (m_buffer->Desc()->CPUAccessFlags)
         return E_INVALIDARG;
+
+      if (static_cast<D3D11Device*>(device.ptr())->GetQuadSubdivision())
+        m_buffer->ExposeQuadData();
 
       static_cast<D3D11Device*>(device.ptr())->LockBuffer(buffer);
       m_locked.store(true);
