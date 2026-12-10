@@ -83,7 +83,8 @@ static void testProfileMoves() {
   D3D11QuadProfileDirectory directory(root);
   std::error_code error;
   auto empty = directory.read(error);
-  assert(empty && !error && empty->verified.empty() && empty->hidden.empty() && empty->suggestions.empty());
+  assert(empty && !error && empty->verified.empty() && empty->hidden.empty()
+    && empty->suggestions.empty() && empty->untarget.empty());
 
   auto profile = parseQuadProfile("0123456789012345678901234567890123456789,9876543210987654321098765432109876543210,2,0,columns,mapped");
   assert(profile && directory.suggest(*profile, error));
@@ -92,7 +93,8 @@ static void testProfileMoves() {
   assert(suggestion->verified.empty() && suggestion->hidden.empty());
 
   auto file = std::filesystem::directory_iterator(root / "suggestion")->path();
-  auto approved = root / "verifid-target" / file.filename();
+  auto approved = root / "verified-target" / file.filename();
+  auto excluded = root / "verified-untarget" / file.filename();
   auto hidden = root / "debug-hide" / file.filename();
   std::filesystem::rename(file, approved);
   assert(directory.suggest(*profile, error) && !std::filesystem::exists(file));
@@ -100,12 +102,29 @@ static void testProfileMoves() {
   assert(verified && verified->verified == std::vector<D3D11QuadProfile>{ *profile });
   assert(verified->hidden.empty() && verified->suggestions.empty());
 
-  std::filesystem::rename(approved, hidden);
+  auto legacy = root / "verifid-target";
+  std::filesystem::rename(approved.parent_path(), legacy);
+  assert(directory.read(error) == verified);
+  assert(std::filesystem::exists(approved) && !std::filesystem::exists(legacy));
+
+  std::filesystem::create_directory(legacy);
+  std::filesystem::rename(approved, legacy / file.filename());
+  assert(directory.read(error) == verified && directory.suggest(*profile, error) && !std::filesystem::exists(file));
+  std::filesystem::rename(legacy / file.filename(), hidden);
   auto debug = directory.read(error);
   assert(debug && debug->hidden == std::vector<D3D11QuadPair>{ profile->shaders });
   assert(debug->verified.empty() && debug->suggestions.empty());
 
-  std::filesystem::rename(hidden, file);
+  std::filesystem::rename(hidden, excluded);
+  auto untarget = directory.read(error);
+  assert(untarget && untarget->verified.empty() && untarget->hidden.empty() && untarget->suggestions.empty());
+  assert(untarget->untarget == std::vector<D3D11QuadPair>{ profile->shaders });
+  assert(directory.suggest(*profile, error) && !std::filesystem::exists(file));
+
+  std::filesystem::copy_file(excluded, legacy / file.filename());
+  assert(directory.read(error) == untarget);
+
+  std::filesystem::rename(excluded, file);
   assert(directory.read(error) == suggestion);
   std::filesystem::remove_all(root);
 }

@@ -11,7 +11,19 @@ namespace dxvk {
 
   namespace {
 
-    constexpr std::array<const char*, 3> Folders = { "verifid-target", "debug-hide", "suggestion" };
+    enum class Role { Verified, Hidden, Suggestion, Untarget };
+
+    struct Folder {
+      const char* name;
+      Role role;
+    };
+
+    constexpr Folder VerifiedFolder = { "verified-target", Role::Verified };
+    constexpr Folder SuggestionFolder = { "suggestion", Role::Suggestion };
+    constexpr Folder LegacyVerifiedFolder = { "verifid-target", Role::Verified };
+    constexpr std::array Folders = {
+      VerifiedFolder, Folder{ "debug-hide", Role::Hidden }, SuggestionFolder, Folder{ "verified-untarget", Role::Untarget }
+    };
     constexpr size_t MaxFileBytes = 16u << 10;
     constexpr uint32_t MaxConstantBuffers = 14;
     constexpr uint32_t MaxConstantBufferBytes = 65536;
@@ -59,7 +71,7 @@ namespace dxvk {
         items.push_back(item);
     }
 
-    void readProfileFile(const std::filesystem::path& path, size_t directory, D3D11QuadLiveProfiles& profiles) {
+    void readProfileFile(const std::filesystem::path& path, Role role, D3D11QuadLiveProfiles& profiles) {
       std::ifstream stream(path, std::ios::binary);
       std::array<char, MaxFileBytes + 1> contents;
       stream.read(contents.data(), contents.size());
@@ -70,7 +82,7 @@ namespace dxvk {
       while (!lines.empty()) {
         auto line = take(lines, '\n');
         auto key = take(line, '=');
-        if (key != "d3d11.quadSubdivisionProfiles" && (directory != 1 || key != "d3d11.quadSubdivisionHide"))
+        if (key != "d3d11.quadSubdivisionProfiles" && (role != Role::Hidden || key != "d3d11.quadSubdivisionHide"))
           continue;
         line = trim(line);
         if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
@@ -84,20 +96,47 @@ namespace dxvk {
             if (parseQuadPair(entry, pair))
               addUnique(profiles.hidden, pair);
           } else if (auto profile = parseQuadProfile(entry)) {
-            if (directory == 0) {
+            if (role == Role::Verified) {
               auto existing = std::find_if(profiles.verified.begin(), profiles.verified.end(), [&] (const auto& old) {
                 return old.shaders == profile->shaders;
               });
               if (existing == profiles.verified.end())
                 profiles.verified.push_back(*profile);
-            } else if (directory == 1) {
+            } else if (role == Role::Hidden) {
               addUnique(profiles.hidden, profile->shaders);
+            } else if (role == Role::Untarget) {
+              addUnique(profiles.untarget, profile->shaders);
             } else {
               addUnique(profiles.suggestions, profile->shaders);
             }
           }
         }
       }
+    }
+
+    bool isProfileDirectory(const std::filesystem::path& path) {
+      std::error_code ignored;
+      return std::filesystem::is_directory(std::filesystem::symlink_status(path, ignored));
+    }
+
+    bool readFolder(const std::filesystem::path& root, Folder folder, D3D11QuadLiveProfiles& result, std::error_code& error) {
+      std::vector<std::filesystem::path> files;
+      auto entry = std::filesystem::directory_iterator(root / folder.name, error);
+      while (!error && entry != std::filesystem::directory_iterator()) {
+        if (entry->path().extension() == ".conf") {
+          std::error_code statusError;
+          if (std::filesystem::is_regular_file(entry->symlink_status(statusError)))
+            files.push_back(entry->path());
+        }
+        entry.increment(error);
+      }
+      if (error)
+        return false;
+
+      std::sort(files.begin(), files.end());
+      for (const auto& file : files)
+        readProfileFile(file, folder.role, result);
+      return true;
     }
 
   }
@@ -108,7 +147,8 @@ namespace dxvk {
   }
 
   bool D3D11QuadLiveProfiles::operator==(const D3D11QuadLiveProfiles& other) const {
-    return verified == other.verified && hidden == other.hidden && suggestions == other.suggestions;
+    return verified == other.verified && hidden == other.hidden
+        && suggestions == other.suggestions && untarget == other.untarget;
   }
 
   bool parseQuadPair(std::string_view text, D3D11QuadPair& pair) {
@@ -140,8 +180,19 @@ namespace dxvk {
   : m_root(std::move(root)) { }
 
   bool D3D11QuadProfileDirectory::create(std::error_code& error) const {
+    auto verified = m_root / VerifiedFolder.name;
+    auto legacy = m_root / LegacyVerifiedFolder.name;
+    if (!std::filesystem::exists(verified, error) && !error && isProfileDirectory(legacy)) {
+      // The legacy directory remains readable if the destination already
+      // exists or the file system cannot rename the directory.
+      std::error_code migrationError;
+      std::filesystem::rename(legacy, verified, migrationError);
+    }
+    if (error)
+      return false;
+
     for (auto folder : Folders) {
-      auto directory = m_root / folder;
+      auto directory = m_root / folder.name;
       std::filesystem::create_directories(directory, error);
       if (error)
         return false;
@@ -158,22 +209,21 @@ namespace dxvk {
       return { };
 
     D3D11QuadLiveProfiles result;
-    for (size_t i = 0; i < Folders.size(); i++) {
-      std::vector<std::filesystem::path> files;
-      auto entry = std::filesystem::directory_iterator(m_root / Folders[i], error);
-      while (!error && entry != std::filesystem::directory_iterator()) {
-        if (entry->path().extension() == ".conf") {
-          std::error_code statusError;
-          if (std::filesystem::is_regular_file(entry->symlink_status(statusError)))
-            files.push_back(entry->path());
-        }
-        entry.increment(error);
-      }
-      if (error)
+    for (auto folder : Folders) {
+      if (!readFolder(m_root, folder, result, error))
         return { };
-      std::sort(files.begin(), files.end());
-      for (const auto& file : files)
-        readProfileFile(file, i, result);
+    }
+    if (isProfileDirectory(m_root / LegacyVerifiedFolder.name)) {
+      D3D11QuadLiveProfiles legacy;
+      if (!readFolder(m_root, LegacyVerifiedFolder, legacy, error))
+        return { };
+      for (const auto& profile : legacy.verified) {
+        const auto& pair = profile.shaders;
+        auto contains = [&] (const auto& pairs) { return std::find(pairs.begin(), pairs.end(), pair) != pairs.end(); };
+        if (!contains(result.hidden) && !contains(result.suggestions) && !contains(result.untarget)
+         && std::none_of(result.verified.begin(), result.verified.end(), [&] (const auto& current) { return current.shaders == pair; }))
+          result.verified.push_back(profile);
+      }
     }
     return result;
   }
@@ -186,11 +236,14 @@ namespace dxvk {
     auto ps = profile.shaders[1].toString();
     auto name = vs + "-" + ps + ".conf";
     for (auto folder : Folders) {
-      if (std::filesystem::exists(m_root / folder / name, error) || error)
+      if (std::filesystem::exists(m_root / folder.name / name, error) || error)
         return !error;
     }
+    auto legacy = m_root / LegacyVerifiedFolder.name;
+    if (isProfileDirectory(legacy) && (std::filesystem::exists(legacy / name, error) || error))
+      return !error;
 
-    auto target = m_root / Folders[2] / name;
+    auto target = m_root / SuggestionFolder.name / name;
     auto temporary = target;
     static std::atomic<uint64_t> sequence = { 0 };
     temporary += "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())

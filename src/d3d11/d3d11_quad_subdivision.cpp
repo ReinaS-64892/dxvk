@@ -981,7 +981,8 @@ namespace dxvk {
       return item != profiles.end() ? &*item : nullptr;
     };
     auto profile = m_liveProfiles ? find(m_liveProfiles->verified) : nullptr;
-    if (!profile && (!m_liveProfiles || !contains(m_liveProfiles->suggestions)))
+    bool inactive = m_liveProfiles && (contains(m_liveProfiles->suggestions) || contains(m_liveProfiles->untarget));
+    if (!profile && !inactive)
       profile = find(m_profiles);
     if (hide)
       profile = nullptr;

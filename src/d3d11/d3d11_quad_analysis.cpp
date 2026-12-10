@@ -740,6 +740,7 @@ namespace dxvk {
         return std::find(pairs.begin(), pairs.end(), candidate.shaders) != pairs.end();
       };
       bool managed = m_liveProfiles && (hasPair(m_liveProfiles->hidden) || hasPair(m_liveProfiles->suggestions)
+        || hasPair(m_liveProfiles->untarget)
         || std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& old) {
              return old.shaders == candidate.shaders;
            }));
@@ -775,7 +776,7 @@ namespace dxvk {
     }
     if (!m_directoryError)
       Logger::info(str::format("D3D11 quad analysis: profiles reloaded, verified ", next->verified.size(),
-        ", hidden ", next->hidden.size(), ", suggestions ", next->suggestions.size()));
+        ", hidden ", next->hidden.size(), ", suggestions ", next->suggestions.size(), ", untarget ", next->untarget.size()));
   }
 
 }

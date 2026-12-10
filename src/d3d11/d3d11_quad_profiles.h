@@ -26,6 +26,7 @@ namespace dxvk {
     std::vector<D3D11QuadProfile> verified;
     std::vector<D3D11QuadPair> hidden;
     std::vector<D3D11QuadPair> suggestions;
+    std::vector<D3D11QuadPair> untarget;
 
     bool operator==(const D3D11QuadLiveProfiles& other) const;
   };
