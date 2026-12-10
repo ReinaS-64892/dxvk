@@ -1,0 +1,215 @@
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <chrono>
+#include <fstream>
+#include <string>
+
+#include "d3d11_quad_profiles.h"
+
+namespace dxvk {
+
+  namespace {
+
+    constexpr std::array<const char*, 3> Folders = { "verifid-target", "debug-hide", "suggestion" };
+    constexpr size_t MaxFileBytes = 16u << 10;
+    constexpr uint32_t MaxConstantBuffers = 14;
+    constexpr uint32_t MaxConstantBufferBytes = 65536;
+
+    std::string_view trim(std::string_view text) {
+      auto first = text.find_first_not_of(" \t\r");
+      if (first == text.npos)
+        return { };
+      return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
+    }
+
+    std::string_view take(std::string_view& text, char delimiter) {
+      auto separator = text.find(delimiter);
+      auto field = text.substr(0, separator);
+      text = separator == text.npos ? std::string_view() : text.substr(separator + 1);
+      return trim(field);
+    }
+
+    bool parseDigest(std::string_view text, Sha1Hash& hash) {
+      Sha1Digest bytes;
+      if (text.size() != bytes.size() * 2)
+        return false;
+
+      for (size_t i = 0; i < bytes.size(); i++) {
+        const char* start = text.data() + i * 2;
+        auto result = std::from_chars(start, start + 2, bytes[i], 16);
+        if (result.ec != std::errc() || result.ptr != start + 2)
+          return false;
+      }
+
+      hash = Sha1Hash(bytes);
+      return true;
+    }
+
+    bool parseUint(std::string_view text, uint32_t& value) {
+      if (text.empty())
+        return false;
+      auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+      return result.ec == std::errc() && result.ptr == text.data() + text.size();
+    }
+
+    template<typename T>
+    void addUnique(std::vector<T>& items, const T& item) {
+      if (std::find(items.begin(), items.end(), item) == items.end())
+        items.push_back(item);
+    }
+
+    void readProfileFile(const std::filesystem::path& path, size_t directory, D3D11QuadLiveProfiles& profiles) {
+      std::ifstream stream(path, std::ios::binary);
+      std::array<char, MaxFileBytes + 1> contents;
+      stream.read(contents.data(), contents.size());
+      if (stream.bad() || !stream.eof() || size_t(stream.gcount()) > MaxFileBytes)
+        return;
+
+      std::string_view lines(contents.data(), size_t(stream.gcount()));
+      while (!lines.empty()) {
+        auto line = take(lines, '\n');
+        auto key = take(line, '=');
+        if (key != "d3d11.quadSubdivisionProfiles" && (directory != 1 || key != "d3d11.quadSubdivisionHide"))
+          continue;
+        line = trim(line);
+        if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
+          line.remove_prefix(1);
+          line.remove_suffix(1);
+        }
+        while (!line.empty()) {
+          auto entry = take(line, ';');
+          if (key == "d3d11.quadSubdivisionHide") {
+            D3D11QuadPair pair;
+            if (parseQuadPair(entry, pair))
+              addUnique(profiles.hidden, pair);
+          } else if (auto profile = parseQuadProfile(entry)) {
+            if (directory == 0) {
+              auto existing = std::find_if(profiles.verified.begin(), profiles.verified.end(), [&] (const auto& old) {
+                return old.shaders == profile->shaders;
+              });
+              if (existing == profiles.verified.end())
+                profiles.verified.push_back(*profile);
+            } else if (directory == 1) {
+              addUnique(profiles.hidden, profile->shaders);
+            } else {
+              addUnique(profiles.suggestions, profile->shaders);
+            }
+          }
+        }
+      }
+    }
+
+  }
+
+  bool D3D11QuadProfile::operator==(const D3D11QuadProfile& other) const {
+    return shaders == other.shaders && slot == other.slot && byteOffset == other.byteOffset
+        && columnStorage == other.columnStorage && mappedBuffers == other.mappedBuffers;
+  }
+
+  bool D3D11QuadLiveProfiles::operator==(const D3D11QuadLiveProfiles& other) const {
+    return verified == other.verified && hidden == other.hidden && suggestions == other.suggestions;
+  }
+
+  bool parseQuadPair(std::string_view text, D3D11QuadPair& pair) {
+    auto vs = take(text, ',');
+    return parseDigest(vs, pair[0]) && parseDigest(trim(text), pair[1]);
+  }
+
+  std::optional<D3D11QuadProfile> parseQuadProfile(std::string_view text) {
+    D3D11QuadProfile profile;
+    auto vs = take(text, ',');
+    auto ps = take(text, ',');
+    auto slot = take(text, ',');
+    auto offset = take(text, ',');
+    auto storage = take(text, ',');
+    auto flags = trim(text);
+    if (!parseDigest(vs, profile.shaders[0]) || !parseDigest(ps, profile.shaders[1])
+     || !parseUint(slot, profile.slot) || profile.slot >= MaxConstantBuffers
+     || !parseUint(offset, profile.byteOffset) || profile.byteOffset % 16
+     || profile.byteOffset > MaxConstantBufferBytes - 64
+     || (storage != "columns" && storage != "rows") || (!flags.empty() && flags != "mapped"))
+      return { };
+
+    profile.columnStorage = storage == "columns";
+    profile.mappedBuffers = flags == "mapped";
+    return profile;
+  }
+
+  D3D11QuadProfileDirectory::D3D11QuadProfileDirectory(std::filesystem::path root)
+  : m_root(std::move(root)) { }
+
+  bool D3D11QuadProfileDirectory::create(std::error_code& error) const {
+    for (auto folder : Folders) {
+      auto directory = m_root / folder;
+      std::filesystem::create_directories(directory, error);
+      if (error)
+        return false;
+      if (std::filesystem::is_symlink(std::filesystem::symlink_status(directory, error)))
+        error = std::make_error_code(std::errc::too_many_symbolic_link_levels);
+      if (error)
+        return false;
+    }
+    return true;
+  }
+
+  std::optional<D3D11QuadLiveProfiles> D3D11QuadProfileDirectory::read(std::error_code& error) const {
+    if (!create(error))
+      return { };
+
+    D3D11QuadLiveProfiles result;
+    for (size_t i = 0; i < Folders.size(); i++) {
+      std::vector<std::filesystem::path> files;
+      auto entry = std::filesystem::directory_iterator(m_root / Folders[i], error);
+      while (!error && entry != std::filesystem::directory_iterator()) {
+        if (entry->path().extension() == ".conf") {
+          std::error_code statusError;
+          if (std::filesystem::is_regular_file(entry->symlink_status(statusError)))
+            files.push_back(entry->path());
+        }
+        entry.increment(error);
+      }
+      if (error)
+        return { };
+      std::sort(files.begin(), files.end());
+      for (const auto& file : files)
+        readProfileFile(file, i, result);
+    }
+    return result;
+  }
+
+  bool D3D11QuadProfileDirectory::suggest(const D3D11QuadProfile& profile, std::error_code& error) const {
+    if (!create(error))
+      return false;
+
+    auto vs = profile.shaders[0].toString();
+    auto ps = profile.shaders[1].toString();
+    auto name = vs + "-" + ps + ".conf";
+    for (auto folder : Folders) {
+      if (std::filesystem::exists(m_root / folder / name, error) || error)
+        return !error;
+    }
+
+    auto target = m_root / Folders[2] / name;
+    auto temporary = target;
+    static std::atomic<uint64_t> sequence = { 0 };
+    temporary += "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
+               + "." + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
+    std::ofstream stream(temporary, std::ios::trunc);
+    stream << "d3d11.quadSubdivisionProfiles = \"" << vs << ',' << ps << ',' << profile.slot << ','
+           << profile.byteOffset << ',' << (profile.columnStorage ? "columns" : "rows")
+           << (profile.mappedBuffers ? ",mapped" : "") << "\"\n";
+    stream.close();
+    if (stream)
+      std::filesystem::rename(temporary, target, error);
+    else
+      error = std::make_error_code(std::errc::io_error);
+
+    if (error) {
+      std::error_code cleanupError;
+      std::filesystem::remove(temporary, cleanupError);
+    }
+    return !error;
+  }
+
+}

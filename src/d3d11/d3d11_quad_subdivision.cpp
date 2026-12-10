@@ -1,14 +1,16 @@
 #include <algorithm>
-#include <charconv>
 #include <cmath>
 #include <fstream>
 #include <new>
 #include <string_view>
 #include <utility>
 
+#include "../dxvk/dxvk_context.h"
+#include "../util/util_env.h"
 #include "d3d11_context_state.h"
 #include "d3d11_device.h"
 #include "d3d11_quad_analysis.h"
+#include "d3d11_quad_distance.h"
 #include "d3d11_quad_subdivision.h"
 
 namespace dxvk {
@@ -32,39 +34,6 @@ namespace dxvk {
     constexpr std::array<uint32_t, 4> AttributeComponents = { 3, 2, 3, 4 };
     constexpr std::array<uint32_t, 4> AttributeStarts = { 0, 3, 5, 8 };
 
-    bool parseDigest(std::string_view text, Sha1Hash& hash) {
-      Sha1Digest bytes;
-
-      if (text.size() != bytes.size() * 2)
-        return false;
-
-      for (size_t i = 0; i < bytes.size(); i++) {
-        const char* start = text.data() + i * 2;
-        auto result = std::from_chars(start, start + 2, bytes[i], 16);
-
-        if (result.ec != std::errc() || result.ptr != start + 2)
-          return false;
-      }
-
-      hash = Sha1Hash(bytes);
-      return true;
-    }
-
-    bool parsePair(std::string_view pair, std::array<Sha1Hash, 2>& hashes) {
-      auto separator = pair.find(',');
-      return separator != pair.npos
-          && parseDigest(pair.substr(0, separator), hashes[0])
-          && parseDigest(pair.substr(separator + 1), hashes[1]);
-    }
-
-    bool parseUint(std::string_view text, uint32_t& value) {
-      if (text.empty())
-        return false;
-
-      auto result = std::from_chars(text.data(), text.data() + text.size(), value);
-      return result.ec == std::errc() && result.ptr == text.data() + text.size();
-    }
-
     template<typename T, typename U>
     T bitCast(U value) {
       static_assert(sizeof(T) == sizeof(U));
@@ -80,12 +49,200 @@ namespace dxvk {
   }
 
 
+  struct D3D11QuadSubdivision::DistanceWorker {
+    using View = D3D11QuadDistanceView;
+
+    struct Entry {
+      Quad quad;
+      View view;
+      Rc<DxvkDevice> device;
+      Mesh mesh;
+      uint64_t lastUse = 0;
+      bool pending = true;
+    };
+
+    dxvk::mutex mutex;
+    dxvk::condition_variable ready;
+    std::deque<std::shared_ptr<Entry>> jobs;
+    std::vector<std::shared_ptr<Entry>> cache;
+    uint64_t serial = 0;
+    size_t bytes = 0;
+    std::atomic<bool> stopping = { false };
+    dxvk::thread worker;
+
+    DistanceWorker() : worker([this] { run(); }) {
+      worker.set_priority(ThreadPriority::Lowest);
+    }
+
+    ~DistanceWorker() {
+      {
+        std::lock_guard lock(mutex);
+        stopping = true;
+      }
+      ready.notify_one();
+      worker.join();
+    }
+
+    Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const View& view) {
+      std::unique_lock lock(mutex, std::try_to_lock);
+      if (!lock)
+        return { };
+
+      for (auto& entry : cache) {
+        if (entry->view == view && entry->quad == quad) {
+          entry->lastUse = ++serial;
+          return entry->mesh;
+        }
+      }
+
+      if (jobs.size() >= 8u)
+        return { };
+
+      try {
+        auto entry = std::make_shared<Entry>();
+        entry->quad = quad;
+        entry->view = view;
+        entry->device = device;
+        entry->lastUse = ++serial;
+        cache.push_back(entry);
+        try {
+          jobs.push_back(std::move(entry));
+        } catch (...) {
+          cache.pop_back();
+          throw;
+        }
+      } catch (const std::bad_alloc&) {
+        return { };
+      }
+
+      lock.unlock();
+      ready.notify_one();
+      return { };
+    }
+
+    void run() {
+      env::setThreadName("dxvk-quad-distance");
+      for (;;) {
+        std::shared_ptr<Entry> entry;
+        {
+          std::unique_lock lock(mutex);
+          ready.wait(lock, [&] { return stopping || !jobs.empty(); });
+          if (stopping)
+            return;
+          entry = std::move(jobs.front());
+          jobs.pop_front();
+        }
+
+        Mesh mesh;
+        try {
+          mesh = build(*entry);
+        } catch (const DxvkError& error) {
+          Logger::warn(str::format("D3D11 quad distance: ", error.message()));
+        } catch (const std::exception& error) {
+          Logger::warn(str::format("D3D11 quad distance: ", error.what()));
+        }
+
+        std::lock_guard lock(mutex);
+        bytes += mesh.vertices.length() + mesh.indices.length();
+        entry->mesh = std::move(mesh);
+        entry->pending = false;
+        entry->device = nullptr;
+        while (cache.size() > MaxMeshes || bytes > LargeMeshBudget) {
+          auto oldest = cache.end();
+          for (auto it = cache.begin(); it != cache.end(); ++it) {
+            if (*it != entry && !(*it)->pending && (oldest == cache.end() || (*it)->lastUse < (*oldest)->lastUse))
+              oldest = it;
+          }
+          if (oldest == cache.end())
+            break;
+          bytes -= (*oldest)->mesh.vertices.length() + (*oldest)->mesh.indices.length();
+          cache.erase(oldest);
+        }
+      }
+    }
+
+    Mesh build(const Entry& entry) const {
+      const auto& quad = entry.quad;
+      D3D11QuadDistanceGeometry geometry;
+      geometry.stride = quad.stride;
+      geometry.vertices.resize(6u * quad.stride);
+      for (size_t i = 0; i < quad.corners.size(); i++) {
+        const auto& values = quad.values[quad.corners[i]];
+        std::array<float, 3> position;
+        std::memcpy(position.data(), values.data(), sizeof(position));
+        geometry.positions.push_back(position);
+
+        for (size_t a = 0; a < quad.attributes.size(); a++) {
+          const auto& attr = quad.attributes[a];
+          if (!attr.components)
+            continue;
+          auto size = uint32_t(attr.components * sizeof(uint32_t));
+          if (!i)
+            geometry.fields.push_back({ attr.offset, size, true });
+          std::memcpy(geometry.vertices.data() + i * quad.stride + attr.offset,
+                      values.data() + AttributeStarts[a], size);
+        }
+      }
+
+      D3D11QuadDistanceMesh result;
+      bool complete = subdivideQuadByDistance(geometry, entry.view, [&] (const D3D11QuadDistanceMesh& part) {
+        if (stopping || result.indices.size() + part.indices.size() > UINT32_MAX)
+          return false;
+
+        uint32_t base = uint32_t(result.vertices.size() / quad.stride);
+        result.vertices.insert(result.vertices.end(), part.vertices.begin(), part.vertices.end());
+        for (uint32_t index : part.indices)
+          result.indices.push_back(base + index);
+        return true;
+      });
+      if (!complete || stopping)
+        return { };
+
+      const auto& device = entry.device;
+      auto ctx = device->createContext();
+      ctx->beginRecording(device->createCommandList());
+      auto upload = [&] (const void* data, size_t size, VkBufferUsageFlagBits usage, VkAccessFlagBits access) {
+        DxvkBufferCreateInfo info = { };
+        info.size = size;
+        info.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        info.stages = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+        info.access = access;
+        auto buffer = device->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+        DxvkBufferCreateInfo stagingInfo = { };
+        stagingInfo.size = size;
+        stagingInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        stagingInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        stagingInfo.access = VK_ACCESS_TRANSFER_READ_BIT;
+        auto staging = device->createBuffer(stagingInfo,
+          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (!staging->mapPtr(0))
+          throw DxvkError("distance mesh staging buffer has no mapping");
+        std::memcpy(staging->mapPtr(0), data, size);
+        ctx->uploadBuffer(buffer, 0, staging, 0, size);
+        return buffer;
+      };
+
+      auto vertices = upload(result.vertices.data(), result.vertices.size(),
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+      auto indices = upload(result.indices.data(), result.indices.size() * sizeof(uint32_t),
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_ACCESS_INDEX_READ_BIT);
+      ctx->flushCommandList(nullptr, 0u);
+      device->waitForResource(*indices, DxvkAccess::Write);
+      Logger::info(str::format("D3D11 quad distance: prepared ", result.indices.size() / 3, " triangles"));
+      return { DxvkBufferSlice(std::move(vertices)), DxvkBufferSlice(std::move(indices)),
+               VK_INDEX_TYPE_UINT32, uint32_t(result.indices.size()), 0u };
+    }
+  };
+
+
   D3D11QuadSubdivision::D3D11QuadSubdivision(const D3D11Options& options)
   : m_subdivisions(options.quadSubdivision),
     m_cellSize(options.quadSubdivisionCellSize),
     m_maxSubdivisions(options.quadSubdivisionMaxSubdivisions),
     m_meshBudget(m_maxSubdivisions > StandardSubdivisionLimit ? LargeMeshBudget : StandardMeshBudget),
-    m_diagnostics(options.quadSubdivisionDiagnostics) {
+    m_diagnostics(options.quadSubdivisionDiagnostics),
+    m_liveDirectories(!options.quadSubdivisionAnalysisPath.empty()) {
     std::string_view profiles = options.quadSubdivisionProfiles;
 
     while (!profiles.empty()) {
@@ -93,35 +250,17 @@ namespace dxvk {
       auto entry = profiles.substr(0, end);
       profiles = end == entry.npos ? std::string_view() : profiles.substr(end + 1);
 
-      std::array<std::string_view, 6> fields;
-
-      for (size_t i = 0; i + 1 < fields.size(); i++) {
-        auto delimiter = entry.find(',');
-        fields[i] = entry.substr(0, delimiter);
-        entry = delimiter == entry.npos ? std::string_view() : entry.substr(delimiter + 1);
-      }
-
-      fields.back() = entry;
-      Profile profile;
-
-      if ((!fields[5].empty() && fields[5] != "mapped")
-       || !parseDigest(fields[0], profile.vs) || !parseDigest(fields[1], profile.ps)
-       || !parseUint(fields[2], profile.slot) || profile.slot >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT
-       || !parseUint(fields[3], profile.byteOffset) || profile.byteOffset % 16u
-       || profile.byteOffset > D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16u - 64u
-       || (fields[4] != "rows" && fields[4] != "columns")
-       || m_profiles.size() >= MaxProfiles
-       || std::any_of(m_profiles.begin(), m_profiles.end(), [&] (const Profile& p) {
-            return p.vs == profile.vs && p.ps == profile.ps;
+      auto profile = parseQuadProfile(entry);
+      if (!profile || m_profiles.size() >= MaxProfiles
+       || std::any_of(m_profiles.begin(), m_profiles.end(), [&] (const Profile& existing) {
+            return existing.shaders == profile->shaders;
           })) {
         Logger::warn("D3D11 quad subdivision: invalid, duplicate or excess profile, ignoring the profile list");
         m_profiles.clear();
         break;
       }
 
-      profile.columnStorage = fields[4] == "columns";
-      profile.mappedBuffers = fields[5] == "mapped";
-      m_profiles.push_back(profile);
+      m_profiles.push_back(*profile);
     }
 
     m_mappedProfiles = std::any_of(m_profiles.begin(), m_profiles.end(),
@@ -135,7 +274,7 @@ namespace dxvk {
       auto pair = hidden.substr(0, end);
       std::array<Sha1Hash, 2> hashes;
 
-      if (m_hiddenPairs.size() >= MaxProfiles || !parsePair(pair, hashes)) {
+      if (m_hiddenPairs.size() >= MaxProfiles || !parseQuadPair(pair, hashes)) {
         Logger::warn("D3D11 quad subdivision: invalid or excess hide pairs, hiding disabled");
         m_hiddenPairs.clear();
         break;
@@ -151,7 +290,7 @@ namespace dxvk {
     if (!options.quadSubdivisionCapture.empty()) {
       std::array<Sha1Hash, 2> pair;
 
-      if (!parsePair(options.quadSubdivisionCapture, pair) || options.quadSubdivisionCapturePath.empty()) {
+      if (!parseQuadPair(options.quadSubdivisionCapture, pair) || options.quadSubdivisionCapturePath.empty()) {
         Logger::warn("D3D11 quad subdivision: capture requires a VS/PS pair and DXVK_QUAD_CAPTURE_PATH");
       } else {
         m_capturePair = pair;
@@ -170,6 +309,17 @@ namespace dxvk {
         Logger::warn(str::format("D3D11 quad analysis: could not start worker: ", e.what()));
       } catch (const DxvkError& e) {
         Logger::warn(str::format("D3D11 quad analysis: could not start worker: ", e.message()));
+      }
+    }
+
+    if (options.quadSubdivisionDistance) {
+      try {
+        m_distance = std::make_unique<DistanceWorker>();
+        Logger::info("D3D11 quad subdivision: distance mode enabled");
+      } catch (const std::exception& error) {
+        Logger::warn(str::format("D3D11 quad distance: could not start worker: ", error.what()));
+      } catch (const DxvkError& error) {
+        Logger::warn(str::format("D3D11 quad distance: could not start worker: ", error.message()));
       }
     }
 
@@ -678,7 +828,7 @@ namespace dxvk {
 
 
   bool D3D11QuadSubdivision::probePositions(
-          const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw) {
+          const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw, bool hide) {
     const auto* layout = state.ia.inputLayout.ptr();
     const auto& ib = state.ia.indexBuffer;
 
@@ -727,13 +877,6 @@ namespace dxvk {
       return false;
 
     count(&Counters::positionQuads);
-
-    bool hide = m_hideAll;
-
-    if (!hide && !m_hiddenPairs.empty()) {
-      std::array pair = { state.vs->quadDigest, state.ps->quadDigest };
-      hide = std::find(m_hiddenPairs.begin(), m_hiddenPairs.end(), pair) != m_hiddenPairs.end();
-    }
 
     reportQuad(state, position.binding, mapped, true, hide);
     captureConstants(state);
@@ -806,7 +949,19 @@ namespace dxvk {
      || (state.rs.state && state.rs.state->Desc().FillMode != D3D11_FILL_SOLID))
       return unsupported(&Counters::unsupported);
 
-    if (m_diagnostics && probePositions(state, draw)) {
+    const auto& vs = state.vs->quadDigest;
+    const auto& ps = state.ps->quadDigest;
+    D3D11QuadPair pair = { vs, ps };
+    if (m_liveDirectories && m_analysis) {
+      if (auto profiles = m_analysis->liveProfiles())
+        m_liveProfiles = std::move(profiles);
+    }
+
+    auto contains = [&] (const auto& pairs) {
+      return std::find(pairs.begin(), pairs.end(), pair) != pairs.end();
+    };
+    bool hide = m_hideAll || contains(m_hiddenPairs) || (m_liveProfiles && contains(m_liveProfiles->hidden));
+    if ((m_diagnostics || hide) && probePositions(state, draw, hide)) {
       count(&Counters::hidden);
       return { { }, true };
     }
@@ -819,13 +974,19 @@ namespace dxvk {
      || (ib.format != DXGI_FORMAT_R16_UINT && ib.format != DXGI_FORMAT_R32_UINT))
       return unsupported(&Counters::layoutUnsupported);
 
-    const auto& vs = state.vs->quadDigest;
-    const auto& ps = state.ps->quadDigest;
-    auto profile = std::find_if(m_profiles.begin(), m_profiles.end(), [&] (const Profile& p) {
-      return p.vs == vs && p.ps == ps;
-    });
+    auto find = [&] (const std::vector<Profile>& profiles) -> const Profile* {
+      auto item = std::find_if(profiles.begin(), profiles.end(), [&] (const Profile& profile) {
+        return profile.shaders == pair;
+      });
+      return item != profiles.end() ? &*item : nullptr;
+    };
+    auto profile = m_liveProfiles ? find(m_liveProfiles->verified) : nullptr;
+    if (!profile && (!m_liveProfiles || !contains(m_liveProfiles->suggestions)))
+      profile = find(m_profiles);
+    if (hide)
+      profile = nullptr;
 
-    if (profile == m_profiles.end() && !m_diagnostics && !m_analysis)
+    if (!profile && !m_diagnostics && !m_analysis)
       return { };
 
     auto binding = layout->GetInput(layout->GetAttributeCount()).binding();
@@ -905,15 +1066,18 @@ namespace dxvk {
 
     analyzeConstants(state);
 
+    if (!m_distance && !m_cellSize && !m_subdivisions)
+      return { };
+
     if (vb.buffer->Desc()->Usage != D3D11_USAGE_IMMUTABLE
      || ib.buffer->Desc()->Usage != D3D11_USAGE_IMMUTABLE) {
       count(&Counters::defaultQuads);
 
-      if (profile == m_profiles.end() || !profile->mappedBuffers)
+      if (!profile || !profile->mappedBuffers)
         return { };
     }
 
-    if (profile == m_profiles.end()) {
+    if (!profile) {
       count(&Counters::profileMismatch);
       return { };
     }
@@ -958,6 +1122,43 @@ namespace dxvk {
     if (scale < 100) {
       count(&Counters::belowThreshold);
       return { };
+    }
+
+    if (m_distance) {
+      const auto& transform = state.vs->quadTransform;
+      if (!transform || !profile->columnStorage || transform->model.slot != profile->slot
+       || transform->model.firstRegister * 16u != profile->byteOffset)
+        return unsupported(&Counters::matrixUnknown);
+
+      const auto& projection = transform->projection;
+      const auto& projectionBinding = state.cbv[D3D11ShaderType::eVertex].buffers[projection.slot];
+      uint64_t projectionOffset = uint64_t(projection.firstRegister) * 16u;
+      if (!projectionBinding.buffer || projectionBinding.buffer->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER
+       || projectionOffset + sizeof(matrix) > uint64_t(projectionBinding.constantBound) * 16u)
+        return unsupported(&Counters::matrixUnknown);
+
+      projectionOffset += uint64_t(projectionBinding.constantOffset) * 16u;
+      auto data = bufferData(*projectionBinding.buffer.ptr(), projectionOffset, sizeof(matrix));
+      if (!data.data && profile->mappedBuffers) {
+        auto mapped = mappedBufferData(*projectionBinding.buffer.ptr());
+        if (mapped.data && mapped.contains(projectionOffset, sizeof(matrix)))
+          data = { mapped.data + projectionOffset, sizeof(matrix) };
+      }
+      if (!data.data)
+        return unsupported(&Counters::matrixUnknown);
+
+      float projectionMatrix[16];
+      std::memcpy(projectionMatrix, data.data, sizeof(projectionMatrix));
+      auto view = readQuadDistanceView(matrix, projectionMatrix);
+      if (!view)
+        return unsupported(&Counters::matrixUnknown);
+
+      auto mesh = m_distance->get(device.GetDXVKDevice(), quad, *view);
+      if (mesh.indexCount) {
+        count(&Counters::replaced);
+        mesh.slot = binding.binding;
+      }
+      return { std::move(mesh), false };
     }
 
     double requested = m_cellSize ? std::ceil(scale / m_cellSize) : m_subdivisions;

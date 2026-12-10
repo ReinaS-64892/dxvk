@@ -10,6 +10,7 @@
 
 #include "../dxvk/dxvk_buffer.h"
 #include "../util/sha1/sha1_util.h"
+#include "d3d11_quad_profiles.h"
 
 namespace dxvk {
 
@@ -49,7 +50,7 @@ namespace dxvk {
     ~D3D11QuadSubdivision();
 
     bool enabled() const {
-      return m_analysis || ((m_subdivisions || m_cellSize) && (m_diagnostics || !m_profiles.empty()));
+      return m_analysis || m_distance || ((m_subdivisions || m_cellSize) && (m_diagnostics || !m_profiles.empty()));
     }
 
     void updateBuffer(D3D11Buffer& buffer, size_t offset, size_t size,
@@ -80,14 +81,8 @@ namespace dxvk {
 
   private:
 
-    struct Profile {
-      Sha1Hash vs;
-      Sha1Hash ps;
-      uint32_t slot = 0;
-      uint32_t byteOffset = 0;
-      bool columnStorage = false;
-      bool mappedBuffers = false;
-    };
+    struct DistanceWorker;
+    using Profile = D3D11QuadProfile;
 
     struct BufferData {
       const uint8_t* data = nullptr;
@@ -154,6 +149,7 @@ namespace dxvk {
     uint32_t m_maxSubdivisions;
     size_t m_meshBudget;
     bool m_diagnostics;
+    bool m_liveDirectories;
     bool m_hideAll = false;
     bool m_mappedProfiles = false;
     std::vector<std::array<Sha1Hash, 2>> m_hiddenPairs;
@@ -165,6 +161,8 @@ namespace dxvk {
     uint64_t m_captureSamples = 0;
     std::vector<Profile> m_profiles;
     std::unique_ptr<D3D11QuadAnalysis> m_analysis;
+    std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;
+    std::unique_ptr<DistanceWorker> m_distance;
     struct ReportedQuad {
       Sha1Hash vs;
       Sha1Hash ps;
@@ -189,7 +187,7 @@ namespace dxvk {
     void analyzeConstants(const D3D11ContextState& state);
     bool writeCapture(const std::string& filename, const void* data, size_t bytes) const;
 
-    bool probePositions(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw);
+    bool probePositions(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw, bool hide);
 
     void reportQuad(const D3D11ContextState& state, uint32_t slot,
                     bool mapped, bool positionOnly, bool hidden = false);

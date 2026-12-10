@@ -17,6 +17,7 @@
 #include "d3d11_class_linkage.h"
 #include "d3d11_device_child.h"
 #include "d3d11_interfaces.h"
+#include "d3d11_quad_transform.h"
 #include "d3d11_util.h"
 
 namespace dxvk {
@@ -253,6 +254,7 @@ namespace dxvk {
     Sha1Hash quadDigest = Sha1Digest();
     Sha1Hash quadSignature = Sha1Digest();
     std::shared_ptr<const D3D11QuadShaderCode> quadAnalysisCode;
+    std::optional<D3D11QuadTransform> quadTransform;
 
     const D3D11CommonShader* GetCommonShader() const {
       return &m_shader;

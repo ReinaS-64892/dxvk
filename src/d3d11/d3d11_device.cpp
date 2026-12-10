@@ -61,7 +61,7 @@ namespace dxvk {
       m_dxvkDevice->setSubmissionTimeout(-1ull);
 
     if (!Is11on12 && (m_d3d11Options.quadSubdivision || m_d3d11Options.quadSubdivisionCellSize
-                  || m_d3d11Options.quadSubdivisionAnalyze)) {
+                  || m_d3d11Options.quadSubdivisionDistance || m_d3d11Options.quadSubdivisionAnalyze)) {
       auto subdivision = std::make_unique<D3D11QuadSubdivision>(m_d3d11Options);
 
       if (subdivision->enabled())
@@ -869,6 +869,12 @@ namespace dxvk {
         shader->quadSignature = Sha1Hash::compute(signature.getData(0), signature.getSize());
 
       shader->quadDigest = Sha1Hash::compute(pShaderBytecode, BytecodeLength);
+      if (m_d3d11Options.quadSubdivisionDistance) {
+        try {
+          shader->quadTransform = findQuadTransform(pShaderBytecode, BytecodeLength);
+        } catch (const std::bad_alloc&) { }
+      }
+
       shader->quadAnalysisCode = m_quadSubdivision->retainAnalysisCode(pShaderBytecode, BytecodeLength);
       m_quadSubdivision->captureShader(VK_SHADER_STAGE_VERTEX_BIT, shader->quadDigest, pShaderBytecode, BytecodeLength);
     }

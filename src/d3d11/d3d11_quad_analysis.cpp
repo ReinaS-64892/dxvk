@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <optional>
 
 #include <dxbc/dxbc_container.h>
@@ -13,6 +12,7 @@
 #include "../util/util_string.h"
 
 #include "d3d11_quad_analysis.h"
+#include "d3d11_quad_transform.h"
 
 namespace dxvk {
 
@@ -29,8 +29,6 @@ namespace dxvk {
     constexpr size_t InstructionLimit = 4096;
     constexpr size_t TransformGapLimit = 32;
     constexpr uint8_t IdentitySwizzle = 0xe4u;
-
-    std::atomic<uint32_t> g_analysisId = { 0u };
 
     bool direct(const Operand& op, RegisterType type, uint32_t dimensions) {
       if (op.getRegisterType() != type || op.getIndexDimensions() != dimensions)
@@ -110,9 +108,19 @@ namespace dxvk {
        || !fullSource(ops[2].getSrc(2), RegisterType::eTemp, temporary))
         return { };
 
-      auto* y = matrixVector(ops[0], type, input, Component::eY);
-      auto* x = matrixVector(ops[1], type, input, Component::eX);
-      auto* z = matrixVector(ops[2], type, input, Component::eZ);
+      std::array<const Operand*, 3> columns = { };
+      for (size_t i = 0; i < columns.size(); i++) {
+        for (size_t axis = 0; axis < columns.size(); axis++) {
+          if (auto column = matrixVector(ops[i], type, input, Component(axis))) {
+            if (columns[axis])
+              return { };
+            columns[axis] = column;
+            break;
+          }
+        }
+      }
+
+      auto [x, y, z] = columns;
 
       if (!x || !y || !z || x->getIndex(1) > 4092u)
         return { };
@@ -166,9 +174,9 @@ namespace dxvk {
     // Recognize a model transform followed by a separate transform which
     // actually produces SV_Position. Merely finding four registers is
     // insufficient: view and projection data can also be bound as constants.
-    std::optional<Matrix> findModelMatrix(
+    std::optional<D3D11QuadTransform> findModelMatrix(
             const std::vector<Instruction>& ops, uint32_t position, uint32_t clip) {
-      std::optional<Matrix> result;
+      std::optional<D3D11QuadTransform> result;
 
       for (size_t i = 0; i + 7 < ops.size(); i++) {
         auto model = multiplyMatrix(&ops[i], RegisterType::eInput, position, true);
@@ -210,10 +218,12 @@ namespace dxvk {
             }
 
             if (producesClip) {
-              if (result && (result->slot != model->slot || result->firstRegister != model->firstRegister))
+              D3D11QuadTransform transform = { { model->slot, model->firstRegister },
+                                               { projection->slot, projection->firstRegister } };
+              if (result && !(*result == transform))
                 return { };
 
-              result = model;
+              result = transform;
               break;
             }
           }
@@ -487,6 +497,38 @@ namespace dxvk {
   }
 
 
+  std::optional<D3D11QuadTransform> findQuadTransform(const void* bytecode, size_t size, bool* affine) {
+    Container container(bytecode, size);
+    Signature input(container.getInputSignatureChunk());
+    Signature output(container.getOutputSignatureChunk());
+    Parser parser(container.getCodeChunk());
+    if (!input || !output || !parser || parser.getShaderInfo().getType() != ShaderType::eVertex)
+      return { };
+
+    std::vector<Instruction> ops;
+    while (parser && ops.size() < InstructionLimit) {
+      auto op = parser.parseInstruction();
+      if (!op)
+        return { };
+      ops.push_back(std::move(op));
+    }
+
+    auto position = input.findSemantic(0u, "POSITION", 0u);
+    auto clip = output.findSemantic(0u, "SV_Position", 0u);
+    if (parser || position == input.end() || clip == output.end() || clip->getSystemValue() != SignatureSysval::ePosition)
+      return { };
+
+    auto transform = findModelMatrix(ops, uint32_t(position->getRegisterIndex()), uint32_t(clip->getRegisterIndex()));
+    if (!transform || transform->model.slot >= std::tuple_size_v<D3D11QuadAnalysis::Constants>
+     || transform->projection.slot >= std::tuple_size_v<D3D11QuadAnalysis::Constants>)
+      return { };
+
+    if (affine)
+      *affine = vertexIsAffine(input, output, ops);
+    return transform;
+  }
+
+
   D3D11QuadShaderCode::D3D11QuadShaderCode(const std::shared_ptr<std::atomic<size_t>>& budget,
           const uint8_t* bytes, size_t size)
   : budget(budget), bytes(bytes, bytes + size) { }
@@ -498,12 +540,8 @@ namespace dxvk {
 
 
   D3D11QuadAnalysis::D3D11QuadAnalysis(std::string path) {
-    if (!path.empty()) {
-      auto id = g_analysisId.fetch_add(1, std::memory_order_relaxed);
-      auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-      m_path = str::format(path, "/", env::getExeBaseName(), "-qs-auto-profiles-", timestamp, "-", id, ".conf");
-    }
+    if (!path.empty())
+      m_directories.emplace(str::topath(path.c_str()).c_str());
 
     m_worker = dxvk::thread([this] { run(); });
     m_worker.set_priority(ThreadPriority::Lowest);
@@ -522,7 +560,7 @@ namespace dxvk {
     Logger::info(str::format("D3D11 quad analysis: pairs ", m_candidates.size(),
       ", samples checked ", m_checkedSamples, ", dropped samples ", m_droppedSamples,
       ", unretained shader bytecodes ", m_unretainedShaders.load(std::memory_order_relaxed),
-      ", profile candidates ", m_profiles.size()));
+      ", profile candidates ", m_profileCount));
   }
 
 
@@ -601,27 +639,49 @@ namespace dxvk {
   }
 
 
+  std::shared_ptr<const D3D11QuadLiveProfiles> D3D11QuadAnalysis::liveProfiles() {
+    std::unique_lock lock(m_mutex, std::try_to_lock);
+    return lock ? m_liveProfiles : nullptr;
+  }
+
+
   void D3D11QuadAnalysis::run() {
     env::setThreadName("dxvk-quad-analysis");
+    auto nextPoll = std::chrono::steady_clock::now();
+    constexpr auto PollInterval = std::chrono::milliseconds(250);
 
     for (;;) {
       Job job;
       {
         std::unique_lock lock(m_mutex);
-        m_ready.wait(lock, [&] { return m_stopping || !m_jobs.empty(); });
+        auto ready = [&] { return m_stopping || !m_jobs.empty(); };
+        if (m_directories) {
+          auto remaining = nextPoll - std::chrono::steady_clock::now();
+          if (remaining > std::chrono::milliseconds::zero())
+            m_ready.wait_for(lock, std::chrono::ceil<std::chrono::milliseconds>(remaining), ready);
+        } else {
+          m_ready.wait(lock, ready);
+        }
 
-        if (m_jobs.empty())
+        if (m_jobs.empty() && m_stopping)
           return;
-
-        job = std::move(m_jobs.front());
-        m_jobs.pop_front();
+        if (!m_jobs.empty()) {
+          job = std::move(m_jobs.front());
+          m_jobs.pop_front();
+        }
       }
 
       try {
-        if (!job.candidate->complete.load(std::memory_order_relaxed))
+        if (m_directories && std::chrono::steady_clock::now() >= nextPoll) {
+          reloadProfiles();
+          nextPoll = std::chrono::steady_clock::now() + PollInterval;
+        }
+        if (job.candidate && !job.candidate->complete.load(std::memory_order_relaxed))
           analyze(job);
       } catch (const std::bad_alloc&) {
-        job.candidate->complete.store(true, std::memory_order_relaxed);
+        nextPoll = std::chrono::steady_clock::now() + PollInterval;
+        if (job.candidate)
+          job.candidate->complete.store(true, std::memory_order_relaxed);
       }
     }
   }
@@ -637,37 +697,9 @@ namespace dxvk {
     if (result == m_vertexResults.end()) {
       VertexResult vertex = { candidate.shaders[0] };
       const auto& bytes = candidate.code[0]->bytes;
-      Container container(bytes.data(), bytes.size());
-      Signature input(container.getInputSignatureChunk());
-      Signature output(container.getOutputSignatureChunk());
-      Parser parser(container.getCodeChunk());
-      std::vector<Instruction> ops;
-
-      if (input && output && parser && parser.getShaderInfo().getType() == ShaderType::eVertex) {
-        while (parser && ops.size() < InstructionLimit) {
-          auto op = parser.parseInstruction();
-
-          if (!op) {
-            ops.clear();
-            break;
-          }
-
-          ops.push_back(std::move(op));
-        }
-
-        auto position = input.findSemantic(0u, "POSITION", 0u);
-        auto clip = output.findSemantic(0u, "SV_Position", 0u);
-
-        if (!parser && position != input.end() && clip != output.end()
-         && clip->getSystemValue() == SignatureSysval::ePosition) {
-          auto matrix = findModelMatrix(ops, uint32_t(position->getRegisterIndex()), uint32_t(clip->getRegisterIndex()));
-
-          if (matrix && matrix->slot < job.constants.size()) {
-            vertex.slot = matrix->slot;
-            vertex.firstRegister = matrix->firstRegister;
-            vertex.affine = vertexIsAffine(input, output, ops);
-          }
-        }
+      if (auto transform = findQuadTransform(bytes.data(), bytes.size(), &vertex.affine)) {
+        vertex.slot = transform->model.slot;
+        vertex.firstRegister = transform->model.firstRegister;
       }
 
       m_vertexResults.push_back(vertex);
@@ -696,46 +728,54 @@ namespace dxvk {
     }
 
     bool safe = result->affine && pixelSupportsSubdivision(candidate.code[1]->bytes);
+    if (safe && m_directoryError)
+      return;
+
     Logger::info(str::format(description, ", b", result->slot, "[", result->firstRegister,
       "], scale ", scale, ", ", safe ? "profile candidate" : "subdivision compatibility unknown"));
 
-    if (safe && m_profiles.size() < 32) {
-      m_profiles.push_back(str::format(candidate.shaders[0].toString(), ",", candidate.shaders[1].toString(),
-        ",", result->slot, ",", result->firstRegister * 16u, ",columns,mapped"));
-      saveProfiles();
+    if (safe) {
+      D3D11QuadProfile profile = { candidate.shaders, result->slot, result->firstRegister * 16u, true, true };
+      auto hasPair = [&] (const auto& pairs) {
+        return std::find(pairs.begin(), pairs.end(), candidate.shaders) != pairs.end();
+      };
+      bool managed = m_liveProfiles && (hasPair(m_liveProfiles->hidden) || hasPair(m_liveProfiles->suggestions)
+        || std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& old) {
+             return old.shaders == candidate.shaders;
+           }));
+      if (m_directories && !managed) {
+        std::error_code error;
+        if (!m_directories->suggest(profile, error)) {
+          Logger::warn(str::format("D3D11 quad analysis: could not write suggestion: ", error.message()));
+          return;
+        }
+      }
+      ++m_profileCount;
     }
 
     candidate.complete.store(true, std::memory_order_relaxed);
   }
 
 
-  void D3D11QuadAnalysis::saveProfiles() const {
-    if (m_path.empty())
+  void D3D11QuadAnalysis::reloadProfiles() {
+    std::error_code error;
+    auto read = m_directories->read(error);
+    if (!read && !m_directoryError)
+      Logger::warn(str::format("D3D11 quad analysis: cannot read profile directories: ", error.message()));
+    m_directoryError = !read;
+
+    auto profiles = read ? std::move(*read) : D3D11QuadLiveProfiles();
+    if (m_liveProfiles && *m_liveProfiles == profiles)
       return;
 
-    std::filesystem::path path(str::topath(m_path.c_str()).c_str());
-    auto temporary = path;
-    temporary += ".tmp";
-    std::ofstream file(temporary, std::ios::trunc);
-    file << "# Automatically analyzed candidates. Select this configuration explicitly after review.\n";
-    file << "d3d11.quadSubdivision = 10m\nd3d11.quadSubdivisionDiagnostics = True\n";
-    file << "d3d11.quadSubdivisionProfiles = \"";
-
-    for (size_t i = 0; i < m_profiles.size(); i++)
-      file << (i ? ";" : "") << m_profiles[i];
-
-    file << "\"\n";
-    file.close();
-
-    std::error_code error;
-
-    if (file)
-      std::filesystem::rename(temporary, path, error);
-
-    if (file && !error)
-      Logger::info(str::format("D3D11 quad analysis: wrote ", m_path));
-    else
-      Logger::warn(str::format("D3D11 quad analysis: could not write ", m_path));
+    auto next = std::make_shared<const D3D11QuadLiveProfiles>(std::move(profiles));
+    {
+      std::lock_guard lock(m_mutex);
+      m_liveProfiles = next;
+    }
+    if (!m_directoryError)
+      Logger::info(str::format("D3D11 quad analysis: profiles reloaded, verified ", next->verified.size(),
+        ", hidden ", next->hidden.size(), ", suggestions ", next->suggestions.size()));
   }
 
 }

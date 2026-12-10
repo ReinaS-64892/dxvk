@@ -33,6 +33,8 @@ namespace dxvk {
 
     auto subdivisions = config.getOption<std::string>("d3d11.quadSubdivision", "0");
 
+    this->quadSubdivisionDistance = subdivisions == "distance";
+
     if (subdivisions == "1m")
       this->quadSubdivisionCellSize = 1;
     else if (subdivisions == "10m")
@@ -55,7 +57,7 @@ namespace dxvk {
       this->quadSubdivisionMaxSubdivisions = uint32_t(limit);
     }
 
-    if (this->quadSubdivision || this->quadSubdivisionCellSize) {
+    if (this->quadSubdivision || this->quadSubdivisionCellSize || this->quadSubdivisionDistance) {
       this->quadSubdivisionDiagnostics = config.getOption<bool>("d3d11.quadSubdivisionDiagnostics", false);
       this->quadSubdivisionProfiles = config.getOption<std::string>("d3d11.quadSubdivisionProfiles", "");
 
@@ -67,13 +69,12 @@ namespace dxvk {
           this->quadSubdivisionCapturePath = env::getEnvVar("DXVK_QUAD_CAPTURE_PATH");
       }
     } else if (subdivisions != "0") {
-      Logger::warn("D3D11: quadSubdivision expects 0, 32, 128, 10m or 1m");
+      Logger::warn("D3D11: quadSubdivision expects 0, 32, 128, 10m, 1m or distance");
     }
 
-    this->quadSubdivisionAnalyze = config.getOption<bool>("d3d11.quadSubdivisionAnalyze", false);
-
-    if (this->quadSubdivisionAnalyze)
-      this->quadSubdivisionAnalysisPath = env::getEnvVar("DXVK_QUAD_ANALYSIS_PATH");
+    this->quadSubdivisionAnalysisPath = env::getEnvVar("DXVK_QUAD_ANALYSIS_PATH");
+    this->quadSubdivisionAnalyze = config.getOption<bool>("d3d11.quadSubdivisionAnalyze", false)
+                               || !this->quadSubdivisionAnalysisPath.empty();
 
     // Clamp LOD bias so that people don't abuse this in unintended ways
     this->samplerLodBias = dxvk::fclamp(this->samplerLodBias, -2.0f, 1.0f);

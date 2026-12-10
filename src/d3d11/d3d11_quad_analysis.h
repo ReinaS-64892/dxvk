@@ -10,6 +10,7 @@
 
 #include "../util/sha1/sha1_util.h"
 #include "../util/thread.h"
+#include "d3d11_quad_profiles.h"
 
 namespace dxvk {
 
@@ -27,7 +28,7 @@ namespace dxvk {
   public:
 
     using Code = std::shared_ptr<const D3D11QuadShaderCode>;
-    using Pair = std::array<Sha1Hash, 2>;
+    using Pair = D3D11QuadPair;
     using Constants = std::array<std::vector<float>, 14>;
     static constexpr size_t MaxConstants = 1024; // Bytes per binding and sample.
 
@@ -48,6 +49,7 @@ namespace dxvk {
     // required to look up candidates or decide when to collect a sample.
     std::shared_ptr<Candidate> beginSample(const Pair& shaders, const Code& vs, const Code& ps);
     void submit(std::shared_ptr<Candidate> candidate, Constants constants);
+    std::shared_ptr<const D3D11QuadLiveProfiles> liveProfiles();
 
   private:
 
@@ -63,12 +65,14 @@ namespace dxvk {
       bool affine = false;
     };
 
-    std::string m_path;
+    std::optional<D3D11QuadProfileDirectory> m_directories;
+    std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;
+    bool m_directoryError = false;
     std::shared_ptr<std::atomic<size_t>> m_budget = std::make_shared<std::atomic<size_t>>(0u);
     std::vector<std::shared_ptr<Candidate>> m_candidates;
     std::chrono::steady_clock::time_point m_nextSample = { };
     std::vector<VertexResult> m_vertexResults;
-    std::vector<std::string> m_profiles;
+    size_t m_profileCount = 0;
     std::atomic<uint64_t> m_unretainedShaders = { 0u };
     uint64_t m_droppedSamples = 0;
     uint64_t m_checkedSamples = 0;
@@ -81,7 +85,7 @@ namespace dxvk {
 
     void run();
     void analyze(const Job& job);
-    void saveProfiles() const;
+    void reloadProfiles();
 
   };
 
