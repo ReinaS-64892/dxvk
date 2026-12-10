@@ -18,9 +18,12 @@ namespace dxvk {
 
     Binding model;
     Binding projection;
+    uint32_t positionRegister;
+    bool usesPositionW;
 
     bool operator==(const D3D11QuadTransform& other) const {
-      return model == other.model && projection == other.projection;
+      return model == other.model && projection == other.projection
+          && positionRegister == other.positionRegister && usesPositionW == other.usesPositionW;
     }
   };
 

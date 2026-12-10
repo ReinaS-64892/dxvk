@@ -11,6 +11,7 @@
 #include "../dxvk/dxvk_buffer.h"
 #include "../util/sha1/sha1_util.h"
 #include "d3d11_quad_profiles.h"
+#include "d3d11_quad_plane_probe.h"
 
 namespace dxvk {
 
@@ -72,8 +73,10 @@ namespace dxvk {
 
     std::shared_ptr<const D3D11QuadShaderCode> retainAnalysisCode(const void* bytecode, size_t size);
 
-    void releaseSnapshot(size_t bytes) {
-      m_snapshotBytes.fetch_sub(bytes, std::memory_order_relaxed);
+    void inspectPlane(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw, bool indexed);
+
+    bool analyzesPlanes() const {
+      return m_analyzePlanes && m_analysis;
     }
 
     DrawResult prepareDraw(D3D11Device& device, const D3D11ContextState& state,
@@ -150,6 +153,7 @@ namespace dxvk {
     size_t m_meshBudget;
     bool m_diagnostics;
     bool m_liveDirectories;
+    bool m_analyzePlanes;
     bool m_hideAll = false;
     bool m_mappedProfiles = false;
     std::vector<std::array<Sha1Hash, 2>> m_hiddenPairs;
@@ -171,13 +175,22 @@ namespace dxvk {
     };
 
     std::vector<ReportedQuad> m_reportedPairs;
-    std::atomic<size_t> m_snapshotBytes = { 0u };
+    std::shared_ptr<std::atomic<size_t>> m_snapshotBytes = std::make_shared<std::atomic<size_t>>(0u);
     std::atomic<uint64_t> m_bufferEpoch = { 1u };
     std::vector<CachedMesh> m_meshes;
     size_t m_meshBytes = 0;
     Counters m_counts;
 
-    bool reserveSnapshot(size_t bytes);
+    using PlaneKey = std::array<uint64_t, 8>;
+    std::array<std::pair<PlaneKey, std::chrono::steady_clock::time_point>, 256> m_planeHistory = { };
+    size_t m_planeCursor = 0;
+    uint64_t m_planeAttempts = 0;
+    uint64_t m_planeMissingGeometry = 0;
+    uint64_t m_planeMissingTransform = 0;
+    std::chrono::steady_clock::time_point m_nextPlaneSample = { };
+
+    std::shared_ptr<uint8_t[]> allocateSnapshot(size_t bytes);
+    D3D11QuadPlaneDraw::Snapshot planeSnapshot(const D3D11Buffer& buffer, uint64_t offset, size_t size);
 
     BufferData bufferData(const D3D11Buffer& buffer, uint64_t offset, size_t size) const;
 

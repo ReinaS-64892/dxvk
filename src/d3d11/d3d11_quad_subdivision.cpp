@@ -242,7 +242,8 @@ namespace dxvk {
     m_maxSubdivisions(options.quadSubdivisionMaxSubdivisions),
     m_meshBudget(m_maxSubdivisions > StandardSubdivisionLimit ? LargeMeshBudget : StandardMeshBudget),
     m_diagnostics(options.quadSubdivisionDiagnostics),
-    m_liveDirectories(!options.quadSubdivisionAnalysisPath.empty()) {
+    m_liveDirectories(!options.quadSubdivisionAnalysisPath.empty()),
+    m_analyzePlanes(options.quadSubdivisionAnalyzePlanes) {
     std::string_view profiles = options.quadSubdivisionProfiles;
 
     while (!profiles.empty()) {
@@ -305,6 +306,8 @@ namespace dxvk {
       try {
         m_analysis = std::make_unique<D3D11QuadAnalysis>(options.quadSubdivisionAnalysisPath);
         Logger::info("D3D11 quad analysis: background diagnostics enabled");
+        if (m_analyzePlanes)
+          Logger::info("D3D11 plane analysis: extended diagnostics enabled");
       } catch (const std::exception& e) {
         Logger::warn(str::format("D3D11 quad analysis: could not start worker: ", e.what()));
       } catch (const DxvkError& e) {
@@ -342,15 +345,29 @@ namespace dxvk {
   }
 
 
-  bool D3D11QuadSubdivision::reserveSnapshot(size_t bytes) {
-    size_t used = m_snapshotBytes.load(std::memory_order_relaxed);
-
+  std::shared_ptr<uint8_t[]> D3D11QuadSubdivision::allocateSnapshot(size_t bytes) {
+    auto budget = m_snapshotBytes;
+    size_t used = budget->load(std::memory_order_relaxed);
+    size_t limit = m_analyzePlanes ? 192u << 20 : MaxSnapshotBytes;
     do {
-      if (bytes > MaxSnapshotBytes - used)
-        return false;
-    } while (!m_snapshotBytes.compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
+      if (bytes > limit - used)
+        return { };
+    } while (!budget->compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
 
-    return true;
+    auto* data = new (std::nothrow) uint8_t[bytes];
+    if (!data) {
+      budget->fetch_sub(bytes, std::memory_order_relaxed);
+      return { };
+    }
+
+    try {
+      return std::shared_ptr<uint8_t[]>(data, [budget, bytes] (uint8_t* ptr) {
+        delete[] ptr;
+        budget->fetch_sub(bytes, std::memory_order_relaxed);
+      });
+    } catch (const std::bad_alloc&) {
+      return { };
+    }
   }
 
 
@@ -362,7 +379,7 @@ namespace dxvk {
     constexpr UINT ReadOnlyFlags = GeometryFlags | D3D11_BIND_SHADER_RESOURCE;
     bool immutable = desc.Usage == D3D11_USAGE_IMMUTABLE && !(desc.BindFlags & ~GeometryFlags);
     bool trackedDefault = (m_diagnostics || m_mappedProfiles || m_analysis) && desc.Usage == D3D11_USAGE_DEFAULT
-      && desc.ByteWidth <= MaxDefaultGeometryBufferBytes && !(desc.BindFlags & ~ReadOnlyFlags);
+      && desc.ByteWidth <= (m_analyzePlanes ? 16u << 20 : MaxDefaultGeometryBufferBytes) && !(desc.BindFlags & ~ReadOnlyFlags);
     bool geometry = (immutable || trackedDefault) && (desc.BindFlags & GeometryFlags);
 
     if ((constant ? (m_profiles.empty() && !m_capturePair && !m_analysis) : !geometry) || desc.MiscFlags
@@ -379,16 +396,18 @@ namespace dxvk {
     if (!data || !size || offset > desc.ByteWidth || size > desc.ByteWidth - offset)
       return;
 
-    if (!buffer.m_quadData) {
-      if (!reserveSnapshot(desc.ByteWidth))
-        return;
-
-      buffer.m_quadData.reset(new (std::nothrow) uint8_t[desc.ByteWidth]);
-
-      if (!buffer.m_quadData) {
-        releaseSnapshot(desc.ByteWidth);
+    if (!buffer.m_quadData || !buffer.m_quadData.unique()) {
+      auto replacement = allocateSnapshot(desc.ByteWidth);
+      if (!replacement) {
+        buffer.InvalidateQuadData();
         return;
       }
+
+      if (buffer.m_quadKnownEnd > buffer.m_quadKnownBegin) {
+        size_t begin = buffer.m_quadKnownBegin;
+        std::memcpy(replacement.get() + begin, buffer.m_quadData.get() + begin, buffer.m_quadKnownEnd - begin);
+      }
+      buffer.m_quadData = std::move(replacement);
     }
 
     std::memcpy(buffer.m_quadData.get() + offset, data, size);
@@ -416,7 +435,7 @@ namespace dxvk {
     const auto& desc = *buffer.Desc();
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
 
-    bool geometry = m_diagnostics && (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
+    bool geometry = (m_diagnostics || m_analyzePlanes) && (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
     bool constant = (m_capturePair || m_mappedProfiles || m_analysis) && desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER;
 
     if (desc.Usage == D3D11_USAGE_DYNAMIC && !desc.MiscFlags && (geometry || constant)
@@ -920,6 +939,145 @@ namespace dxvk {
   }
 
 
+  D3D11QuadPlaneDraw::Snapshot D3D11QuadSubdivision::planeSnapshot(
+          const D3D11Buffer& buffer, uint64_t offset, size_t size) {
+    if (buffer.m_quadKnownEnd && bufferData(buffer, buffer.m_quadKnownBegin, 1).data)
+      return { buffer.m_quadData, buffer.m_quadKnownBegin, buffer.m_quadKnownEnd, 0 };
+
+    constexpr size_t MaxMappedRead = 1u << 20;
+    auto mapped = mappedBufferData(buffer);
+    if (!mapped.data || offset >= mapped.size)
+      return { };
+    if (!size)
+      size = std::min(MaxMappedRead, size_t(mapped.size - offset));
+    if (size > MaxMappedRead || !mapped.contains(offset, size))
+      return { };
+
+    auto copy = allocateSnapshot(size);
+    if (!copy)
+      return { };
+    std::memcpy(copy.get(), mapped.data + offset, size);
+    return { std::move(copy), uint32_t(offset), uint32_t(offset + size), uint32_t(offset) };
+  }
+
+
+  void D3D11QuadSubdivision::inspectPlane(
+          const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw, bool indexed) {
+    const auto& ia = state.ia;
+    bool strip = ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    if ((!strip && ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+     || draw.indexCount < 3 || draw.indexCount > D3D11QuadPlaneDraw::MaxElements
+     || draw.instanceCount != 1 || draw.firstInstance || (indexed && !strip && draw.indexCount == 6)
+     || !state.vs || !state.ps || state.hs || state.ds || state.gs
+     || state.instances[D3D11ShaderType::eVertex].instanceCount)
+      return;
+
+    const auto* layout = ia.inputLayout.ptr();
+    if (!layout || layout->quadPositionAttribute >= layout->GetAttributeCount())
+      return;
+
+    const auto& transform = state.vs->quadTransform;
+    if (!transform) {
+      ++m_planeMissingTransform;
+      if (m_planeMissingTransform == 1 || !(m_planeMissingTransform % 131072))
+        Logger::info(str::format("D3D11 plane analysis: draws without recognized transform ", m_planeMissingTransform));
+      return;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    if (now < m_nextPlaneSample)
+      return;
+
+    auto position = layout->GetInput(layout->quadPositionAttribute).attribute();
+    if (position.location != transform->positionRegister
+     || (transform->usesPositionW && position.format != VK_FORMAT_R32G32B32_SFLOAT))
+      return;
+    const auto& vb = ia.vertexBuffers[position.binding];
+    const auto& ib = ia.indexBuffer;
+    if (!vb.buffer || !vb.stride || vb.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES
+     || uint64_t(position.offset) + 3 * sizeof(float) > vb.stride
+     || uint64_t(vb.offset) + position.offset > UINT32_MAX
+     || (indexed && (!ib.buffer || (ib.format != DXGI_FORMAT_R16_UINT && ib.format != DXGI_FORMAT_R32_UINT))))
+      return;
+
+    for (uint32_t i = 0; i < layout->GetBindingCount(); i++) {
+      auto binding = layout->GetInput(layout->GetAttributeCount() + i).binding();
+      if (binding.binding == position.binding && binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX)
+        return;
+    }
+
+    const auto& model = transform->model;
+    const auto& cb = state.cbv[D3D11ShaderType::eVertex].buffers[model.slot];
+    std::array<float, 16> matrix;
+    uint64_t offset = uint64_t(model.firstRegister) * 16u;
+    if (!cb.buffer || cb.buffer->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER
+     || offset + sizeof(matrix) > uint64_t(cb.constantBound) * 16u)
+      return;
+
+    offset += uint64_t(cb.constantOffset) * 16u;
+    auto data = bufferData(*cb.buffer.ptr(), offset, sizeof(matrix));
+    if (!data.data) {
+      auto mapped = mappedBufferData(*cb.buffer.ptr());
+      if (!mapped.data || !mapped.contains(offset, sizeof(matrix)))
+        return;
+      data.data = mapped.data + offset;
+    }
+    std::memcpy(matrix.data(), data.data, sizeof(matrix));
+
+    auto pack = [] (uint32_t a, uint32_t b) { return (uint64_t(a) << 32) | b; };
+    uint64_t basis = 0;
+    for (size_t i = 0; i < 12; i++)
+      basis = (basis * 1099511628211ull) ^ bitCast<uint32_t>(matrix[i]);
+    PlaneKey key = { vb.buffer->GetCookie(), indexed ? ib.buffer->GetCookie() : 0,
+      pack(draw.firstIndex, draw.indexCount), pack(uint32_t(draw.vertexOffset), indexed ? ib.offset : 0),
+      pack(vb.offset, vb.stride), pack(position.offset, uint32_t(ia.primitiveTopology)),
+      pack(state.vs->quadDigest.dword(0), state.ps->quadDigest.dword(0)), basis };
+
+    for (const auto& prior : m_planeHistory) {
+      if (prior.second > now && prior.first == key)
+        return;
+    }
+    m_planeHistory[m_planeCursor++ % m_planeHistory.size()] = { key, now + std::chrono::seconds(15) };
+    m_nextPlaneSample = now + std::chrono::milliseconds(25);
+
+    D3D11QuadPlaneDraw sample;
+    sample.first = draw.firstIndex;
+    sample.baseVertex = draw.vertexOffset;
+    sample.count = draw.indexCount;
+    sample.strip = strip;
+    sample.vertexOffset = vb.offset + position.offset;
+    sample.stride = vb.stride;
+    uint64_t vertexStart = sample.vertexOffset;
+    size_t vertexBytes = 0;
+    if (indexed) {
+      sample.indexSize = ib.format == DXGI_FORMAT_R16_UINT ? 2u : 4u;
+      sample.indexOffset = ib.offset;
+      uint64_t indexStart = uint64_t(ib.offset) + uint64_t(draw.firstIndex) * sample.indexSize;
+      size_t indexCount = strip ? sample.count : sample.count - sample.count % 3;
+      sample.indices = planeSnapshot(*ib.buffer.ptr(), indexStart, indexCount * sample.indexSize);
+    } else {
+      vertexStart += uint64_t(sample.first) * sample.stride;
+      vertexBytes = size_t(sample.count - 1) * sample.stride + 3 * sizeof(float);
+    }
+
+    if (!indexed || sample.indices.bytes)
+      sample.vertices = planeSnapshot(*vb.buffer.ptr(), vertexStart, vertexBytes);
+
+    ++m_planeAttempts;
+    if (sample.vertices.bytes) {
+      m_analysis->submitPlane(std::move(sample), { state.vs->quadDigest, state.ps->quadDigest }, model.slot,
+                              model.firstRegister * 16u, matrix);
+    } else {
+      ++m_planeMissingGeometry;
+    }
+
+    if (!(m_planeAttempts % 256)) {
+      Logger::info(str::format("D3D11 plane analysis: sampled draws ", m_planeAttempts,
+        ", missing geometry ", m_planeMissingGeometry, ", draws without recognized transform ", m_planeMissingTransform));
+    }
+  }
+
+
   D3D11QuadSubdivision::DrawResult D3D11QuadSubdivision::prepareDraw(
           D3D11Device& device, const D3D11ContextState& state,
           const VkDrawIndexedIndirectCommand& draw, bool statisticsActive) {
@@ -1210,7 +1368,7 @@ namespace dxvk {
       ", below_100=", m_counts.belowThreshold, ", mesh_unavailable=", m_counts.meshUnavailable,
       ", replaced=", m_counts.replaced, ", hidden=", m_counts.hidden,
       ", adaptive_capped=", m_counts.adaptiveCapped, ", cache_bytes=", m_meshBytes,
-      ", snapshot_bytes=", m_snapshotBytes.load(std::memory_order_relaxed)));
+      ", snapshot_bytes=", m_snapshotBytes->load(std::memory_order_relaxed)));
   }
 
 }

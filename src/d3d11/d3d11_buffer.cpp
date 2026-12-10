@@ -125,9 +125,6 @@ namespace dxvk {
   
   
   D3D11Buffer::~D3D11Buffer() {
-    if (m_quadData)
-      m_parent->GetQuadSubdivision()->releaseSnapshot(m_desc.ByteWidth);
-
     if (m_desc.CPUAccessFlags && m_11on12.Resource != nullptr)
       m_11on12.Resource->Unmap(0, nullptr);
   }

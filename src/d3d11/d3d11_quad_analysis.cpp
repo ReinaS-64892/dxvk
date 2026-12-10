@@ -89,6 +89,7 @@ namespace dxvk {
       uint32_t slot;
       uint32_t firstRegister;
       uint32_t output;
+      bool usesInputW;
     };
 
 
@@ -155,7 +156,7 @@ namespace dxvk {
        && !fullRegister(dst, RegisterType::eOutput, output))
         return { };
 
-      return Matrix { slot, first, output };
+      return Matrix { slot, first, output, ops[3].getOpToken().getOpCode() == OpCode::eMad };
     }
 
 
@@ -219,7 +220,7 @@ namespace dxvk {
 
             if (producesClip) {
               D3D11QuadTransform transform = { { model->slot, model->firstRegister },
-                                               { projection->slot, projection->firstRegister } };
+                                               { projection->slot, projection->firstRegister }, position, model->usesInputW };
               if (result && !(*result == transform))
                 return { };
 
@@ -626,6 +627,18 @@ namespace dxvk {
 
 
   void D3D11QuadAnalysis::submit(std::shared_ptr<Candidate> candidate, Constants constants) {
+    enqueue({ std::move(candidate), std::move(constants), std::nullopt });
+  }
+
+
+  void D3D11QuadAnalysis::submitPlane(
+          D3D11QuadPlaneDraw draw, const Pair& shaders, uint32_t slot, uint32_t byteOffset,
+          const std::array<float, 16>& model) {
+    enqueue({ nullptr, { }, PlaneJob { std::move(draw), shaders, model, slot, byteOffset } });
+  }
+
+
+  void D3D11QuadAnalysis::enqueue(Job job) {
     std::unique_lock lock(m_mutex, std::try_to_lock);
 
     if (!lock || m_jobs.size() >= QueueLimit) {
@@ -633,7 +646,12 @@ namespace dxvk {
       return;
     }
 
-    m_jobs.push_back({ std::move(candidate), std::move(constants) });
+    try {
+      m_jobs.push_back(std::move(job));
+    } catch (const std::bad_alloc&) {
+      ++m_droppedSamples;
+      return;
+    }
     lock.unlock();
     m_ready.notify_one();
   }
@@ -676,7 +694,9 @@ namespace dxvk {
           reloadProfiles();
           nextPoll = std::chrono::steady_clock::now() + PollInterval;
         }
-        if (job.candidate && !job.candidate->complete.load(std::memory_order_relaxed))
+        if (job.plane)
+          analyzePlane(*job.plane);
+        else if (job.candidate && !job.candidate->complete.load(std::memory_order_relaxed))
           analyze(job);
       } catch (const std::bad_alloc&) {
         nextPoll = std::chrono::steady_clock::now() + PollInterval;
@@ -755,6 +775,42 @@ namespace dxvk {
     }
 
     candidate.complete.store(true, std::memory_order_relaxed);
+  }
+
+
+  void D3D11QuadAnalysis::analyzePlane(const PlaneJob& job) {
+    ++m_planeChecks;
+    auto plane = probeQuadPlane(job.draw, job.model.data());
+    if (!plane)
+      ++m_unavailablePlanes;
+
+    if (!(m_planeChecks % 128))
+      Logger::info(str::format("D3D11 plane analysis: checked ", m_planeChecks,
+        ", unavailable ", m_unavailablePlanes, ", suggestions ", m_reportedPlanes.size()));
+
+    if (!plane || plane->span < 100.0 || m_directoryError)
+      return;
+
+    auto vs = job.shaders[0].toString();
+    auto ps = job.shaders[1].toString();
+    auto geometry = plane->geometry.toString();
+    auto key = vs + ps + geometry;
+    if (m_reportedPlanes.count(key))
+      return;
+
+    if (m_directories) {
+      std::error_code error;
+      if (!m_directories->suggestPlane(job.shaders, *plane, job.slot, job.byteOffset, error)) {
+        Logger::warn(str::format("D3D11 plane analysis: could not write suggestion: ", error.message()));
+        return;
+      }
+    }
+
+    m_reportedPlanes.insert(std::move(key));
+    Logger::info(str::format("D3D11 plane analysis: suggestion, VS ", vs, ", PS ", ps,
+      ", geometry ", geometry, ", b", job.slot, " byte ", job.byteOffset,
+      ", span ", plane->span, " m, longest edge ", plane->longestEdge, " m, planar triangles ", plane->triangles,
+      " / ", plane->drawTriangles));
   }
 
 

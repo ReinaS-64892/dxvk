@@ -47,6 +47,7 @@ d3d11_src = [
   'd3d11_quad_analysis.cpp',
   'd3d11_quad_distance.cpp',
   'd3d11_quad_profiles.cpp',
+  'd3d11_quad_plane_probe.cpp',
   'd3d11_quad_subdivision.cpp',
   'd3d11_query.cpp',
   'd3d11_rasterizer.cpp',

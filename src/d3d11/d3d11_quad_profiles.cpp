@@ -4,8 +4,10 @@
 #include <chrono>
 #include <fstream>
 #include <string>
+#include <sstream>
 
 #include "d3d11_quad_profiles.h"
+#include "d3d11_quad_plane_probe.h"
 
 namespace dxvk {
 
@@ -229,12 +231,35 @@ namespace dxvk {
   }
 
   bool D3D11QuadProfileDirectory::suggest(const D3D11QuadProfile& profile, std::error_code& error) const {
+    const auto vs = profile.shaders[0].toString();
+    const auto ps = profile.shaders[1].toString();
+    std::ostringstream contents;
+    contents << "d3d11.quadSubdivisionProfiles = \"" << vs << ',' << ps << ',' << profile.slot << ','
+             << profile.byteOffset << ',' << (profile.columnStorage ? "columns" : "rows")
+             << (profile.mappedBuffers ? ",mapped" : "") << "\"\n";
+    return writeSuggestion(vs + "-" + ps + ".conf", contents.str(), error);
+  }
+
+  bool D3D11QuadProfileDirectory::suggestPlane(
+          const D3D11QuadPair& shaders, const D3D11QuadPlaneMeasurement& plane,
+          uint32_t slot, uint32_t byteOffset, std::error_code& error) const {
+    auto vs = shaders[0].toString();
+    auto ps = shaders[1].toString();
+    auto geometry = plane.geometry.toString();
+    std::ostringstream contents;
+    contents << "# Plane analysis report\n"
+             << "# VS SHA-1: " << vs << "\n# PS SHA-1: " << ps << "\n# Geometry SHA-1: " << geometry
+             << "\n# Model transform: b" << slot << ", byte offset " << byteOffset
+             << "\n# Planar triangles: " << plane.triangles << " / " << plane.drawTriangles
+             << "\n# Measured span (m): " << plane.span << "\n# Longest source edge (m): " << plane.longestEdge << '\n';
+    return writeSuggestion("plane-" + vs + "-" + ps + "-" + geometry + ".conf", contents.str(), error);
+  }
+
+  bool D3D11QuadProfileDirectory::writeSuggestion(
+          const std::string& name, const std::string& contents, std::error_code& error) const {
     if (!create(error))
       return false;
 
-    auto vs = profile.shaders[0].toString();
-    auto ps = profile.shaders[1].toString();
-    auto name = vs + "-" + ps + ".conf";
     for (auto folder : Folders) {
       if (std::filesystem::exists(m_root / folder.name / name, error) || error)
         return !error;
@@ -249,9 +274,7 @@ namespace dxvk {
     temporary += "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())
                + "." + std::to_string(sequence.fetch_add(1, std::memory_order_relaxed)) + ".tmp";
     std::ofstream stream(temporary, std::ios::trunc);
-    stream << "d3d11.quadSubdivisionProfiles = \"" << vs << ',' << ps << ',' << profile.slot << ','
-           << profile.byteOffset << ',' << (profile.columnStorage ? "columns" : "rows")
-           << (profile.mappedBuffers ? ",mapped" : "") << "\"\n";
+    stream << contents;
     stream.close();
     if (stream)
       std::filesystem::rename(temporary, target, error);

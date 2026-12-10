@@ -6,11 +6,13 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "../util/sha1/sha1_util.h"
 #include "../util/thread.h"
 #include "d3d11_quad_profiles.h"
+#include "d3d11_quad_plane_probe.h"
 
 namespace dxvk {
 
@@ -49,13 +51,24 @@ namespace dxvk {
     // required to look up candidates or decide when to collect a sample.
     std::shared_ptr<Candidate> beginSample(const Pair& shaders, const Code& vs, const Code& ps);
     void submit(std::shared_ptr<Candidate> candidate, Constants constants);
+    void submitPlane(D3D11QuadPlaneDraw draw, const Pair& shaders, uint32_t slot, uint32_t byteOffset,
+                     const std::array<float, 16>& model);
     std::shared_ptr<const D3D11QuadLiveProfiles> liveProfiles();
 
   private:
 
+    struct PlaneJob {
+      D3D11QuadPlaneDraw draw;
+      Pair shaders;
+      std::array<float, 16> model;
+      uint32_t slot;
+      uint32_t byteOffset;
+    };
+
     struct Job {
       std::shared_ptr<Candidate> candidate;
       Constants constants;
+      std::optional<PlaneJob> plane;
     };
 
     struct VertexResult {
@@ -73,6 +86,9 @@ namespace dxvk {
     std::chrono::steady_clock::time_point m_nextSample = { };
     std::vector<VertexResult> m_vertexResults;
     size_t m_profileCount = 0;
+    uint64_t m_planeChecks = 0;
+    uint64_t m_unavailablePlanes = 0;
+    std::unordered_set<std::string> m_reportedPlanes;
     std::atomic<uint64_t> m_unretainedShaders = { 0u };
     uint64_t m_droppedSamples = 0;
     uint64_t m_checkedSamples = 0;
@@ -84,7 +100,9 @@ namespace dxvk {
     dxvk::thread m_worker;
 
     void run();
+    void enqueue(Job job);
     void analyze(const Job& job);
+    void analyzePlane(const PlaneJob& job);
     void reloadProfiles();
 
   };

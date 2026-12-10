@@ -234,7 +234,7 @@ namespace dxvk {
     
     friend class D3D11QuadSubdivision;
 
-    std::unique_ptr<uint8_t[]>     m_quadData;
+    std::shared_ptr<uint8_t[]>     m_quadData;
     uint64_t                      m_quadDataEpoch = 0;
     uint64_t                      m_quadPendingMapEpoch = 0;
     uint64_t                      m_quadMappedEpoch = 0;

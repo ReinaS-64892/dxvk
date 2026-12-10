@@ -10,6 +10,8 @@
 
 namespace dxvk {
 
+  struct D3D11QuadPlaneMeasurement;
+
   using D3D11QuadPair = std::array<Sha1Hash, 2>;
 
   struct D3D11QuadProfile {
@@ -41,9 +43,12 @@ namespace dxvk {
     bool create(std::error_code& error) const;
     std::optional<D3D11QuadLiveProfiles> read(std::error_code& error) const;
     bool suggest(const D3D11QuadProfile& profile, std::error_code& error) const;
+    bool suggestPlane(const D3D11QuadPair& shaders, const D3D11QuadPlaneMeasurement& plane,
+                      uint32_t slot, uint32_t byteOffset, std::error_code& error) const;
 
   private:
     std::filesystem::path m_root;
+    bool writeSuggestion(const std::string& name, const std::string& contents, std::error_code& error) const;
   };
 
 }

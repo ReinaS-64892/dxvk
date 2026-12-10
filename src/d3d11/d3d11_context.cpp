@@ -3570,6 +3570,13 @@ namespace dxvk {
     if (unlikely(HasDirtyGraphicsBindings()))
       ApplyDirtyGraphicsBindings();
 
+    if constexpr (!IsDeferred) {
+      if (auto* subdivision = m_parent->GetQuadSubdivision(); subdivision && subdivision->analyzesPlanes()) {
+        subdivision->inspectPlane(m_state,
+          { draw.vertexCount, draw.instanceCount, draw.firstVertex, 0, draw.firstInstance }, false);
+      }
+    }
+
     // Batch consecutive draws if there are no state changes
     if (m_csDataType == D3D11CmdType::Draw) {
       auto* drawInfo = m_csChunk->pushData(m_csData, 1u);
@@ -3597,6 +3604,8 @@ namespace dxvk {
 
     if constexpr (!IsDeferred) {
       if (auto* subdivision = m_parent->GetQuadSubdivision()) {
+        if (subdivision->analyzesPlanes())
+          subdivision->inspectPlane(m_state, draw, true);
         auto result = subdivision->prepareDraw(*m_parent, m_state, draw, m_quadStatisticsQueries != 0u);
 
         if (result.hidden)
