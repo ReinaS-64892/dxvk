@@ -25,8 +25,18 @@ namespace dxvk {
   };
 
   struct D3D11QuadLiveProfiles {
+    struct HiddenQuad {
+      D3D11QuadPair shaders;
+      Sha1Hash geometry;
+
+      bool operator==(const HiddenQuad& other) const {
+        return shaders == other.shaders && geometry == other.geometry;
+      }
+    };
+
     std::vector<D3D11QuadProfile> verified;
     std::vector<D3D11QuadPair> hidden;
+    std::vector<HiddenQuad> hiddenQuads;
     std::vector<D3D11QuadPair> suggestions;
     std::vector<D3D11QuadPair> untarget;
 

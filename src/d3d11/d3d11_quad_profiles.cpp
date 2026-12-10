@@ -81,8 +81,26 @@ namespace dxvk {
         return;
 
       std::string_view lines(contents.data(), size_t(stream.gcount()));
+      bool quadReport = false;
+      std::optional<Sha1Hash> vs, ps, geometry;
       while (!lines.empty()) {
         auto line = take(lines, '\n');
+        if (role == Role::Hidden && !line.empty() && line.front() == '#') {
+          auto field = take(line, ':');
+          auto readHash = [&] (std::optional<Sha1Hash>& value) {
+            if (!parseDigest(trim(line), value.emplace()))
+              value.reset();
+          };
+          if (field == "# Shape")
+            quadReport = trim(line) == "Unity Quad";
+          else if (field == "# VS SHA-1")
+            readHash(vs);
+          else if (field == "# PS SHA-1")
+            readHash(ps);
+          else if (field == "# Geometry SHA-1")
+            readHash(geometry);
+          continue;
+        }
         auto key = take(line, '=');
         if (key != "d3d11.quadSubdivisionProfiles" && (role != Role::Hidden || key != "d3d11.quadSubdivisionHide"))
           continue;
@@ -114,6 +132,8 @@ namespace dxvk {
           }
         }
       }
+      if (quadReport && vs && ps && geometry)
+        addUnique(profiles.hiddenQuads, { { *vs, *ps }, *geometry });
     }
 
     bool isProfileDirectory(const std::filesystem::path& path) {
@@ -122,10 +142,20 @@ namespace dxvk {
     }
 
     bool readFolder(const std::filesystem::path& root, Folder folder, D3D11QuadLiveProfiles& result, std::error_code& error) {
+      static const std::array reportPrefixes = {
+        std::filesystem::path("plane-").native(),
+        std::filesystem::path("unity-quad-").native(),
+        std::filesystem::path("unity-plane-").native(),
+      };
+      bool reviewOnly = folder.role == Role::Suggestion || folder.role == Role::Untarget;
       std::vector<std::filesystem::path> files;
       auto entry = std::filesystem::directory_iterator(root / folder.name, error);
       while (!error && entry != std::filesystem::directory_iterator()) {
-        if (entry->path().extension() == ".conf") {
+        auto name = entry->path().filename();
+        bool report = reviewOnly && std::any_of(reportPrefixes.begin(), reportPrefixes.end(), [&] (const auto& prefix) {
+          return name.native().compare(0, prefix.size(), prefix) == 0;
+        });
+        if (!report && name.extension() == ".conf") {
           std::error_code statusError;
           if (std::filesystem::is_regular_file(entry->symlink_status(statusError)))
             files.push_back(entry->path());
@@ -149,7 +179,7 @@ namespace dxvk {
   }
 
   bool D3D11QuadLiveProfiles::operator==(const D3D11QuadLiveProfiles& other) const {
-    return verified == other.verified && hidden == other.hidden
+    return verified == other.verified && hidden == other.hidden && hiddenQuads == other.hiddenQuads
         && suggestions == other.suggestions && untarget == other.untarget;
   }
 
@@ -257,6 +287,8 @@ namespace dxvk {
     if (plane.worldMeasured) {
       contents << "# Model transform: b" << slot << ", byte offset " << byteOffset
                << "\n# Measured span (m): " << plane.span << "\n# Longest source edge (m): " << plane.longestEdge << '\n';
+      if (primitive)
+        contents << "# Longest primitive side (m): " << plane.longestSide << '\n';
     } else {
       contents << "# World size unavailable\n";
     }

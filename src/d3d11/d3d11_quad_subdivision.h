@@ -73,7 +73,8 @@ namespace dxvk {
 
     std::shared_ptr<const D3D11QuadShaderCode> retainAnalysisCode(const void* bytecode, size_t size);
 
-    void inspectPlane(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw, bool indexed);
+    bool inspectPlane(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw,
+                      bool indexed, bool statisticsActive);
 
     bool analyzesPlanes() const {
       return m_analyze && m_analysis;
@@ -167,6 +168,8 @@ namespace dxvk {
     std::vector<Profile> m_profiles;
     std::unique_ptr<D3D11QuadAnalysis> m_analysis;
     std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;
+    uint64_t m_liveProfileRevision = 0;
+    bool m_reportedHiddenQuad = false;
     std::unique_ptr<DistanceWorker> m_distance;
     struct ReportedQuad {
       Sha1Hash vs;
@@ -184,17 +187,19 @@ namespace dxvk {
 
     using PlaneKey = std::array<uint64_t, 8>;
     std::array<std::pair<PlaneKey, std::chrono::steady_clock::time_point>, 256> m_planeHistory = { };
-    size_t m_planeCursor = 0;
     uint64_t m_planeAttempts = 0;
     uint64_t m_planeMissingGeometry = 0;
     uint64_t m_planeMissingTransform = 0;
     uint64_t m_primitiveAttempts = 0;
     uint64_t m_primitiveMissingGeometry = 0;
     std::chrono::steady_clock::time_point m_nextPlaneSample = { };
-    std::chrono::steady_clock::time_point m_nextPrimitiveSample = { };
+    std::array<std::chrono::steady_clock::time_point, 2> m_nextPrimitiveSample = { };
 
     std::shared_ptr<uint8_t[]> allocateSnapshot(size_t bytes);
     D3D11QuadPlaneDraw::Snapshot planeSnapshot(const D3D11Buffer& buffer, uint64_t offset, size_t size);
+    bool readPrimitivePositions(const D3D11Buffer& vb, const D3D11Buffer* ib,
+                                const D3D11QuadPlaneDraw& draw, void* positions) const;
+    void refreshLiveProfiles();
 
     BufferData bufferData(const D3D11Buffer& buffer, uint64_t offset, size_t size) const;
 

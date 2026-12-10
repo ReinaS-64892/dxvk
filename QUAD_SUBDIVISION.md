@@ -199,6 +199,8 @@ D3D11 フロントエンドは、従来の厳しい形状・入力・状態の�
 
 完全解析は、直接描画する三角形リストとストリップから `POSITION0` の連結平面を検出する。ワールド空間での幅が100 m以上の平面を報告する。モデル変換は、頂点シェーダーの投影まで追跡できるものと、定数バッファ内の隣接する逆行列との積で検証できるものに対応する。
 
-`DXVK_QUAD_ANALYSIS_PATH` を指定すると、標準形状は `suggestion/unity-quad-*.conf` または `suggestion/unity-plane-*.conf`、汎用平面は `suggestion/plane-*.conf` にハッシュと計測値を保存する。これらは解析レポートで、分割や非表示の切り替えには `d3d11.quadSubdivisionProfiles` を含むプロファイルを使う。CPU から読み取れるバッファをサンプリングし、形状判定とファイル出力はワーカーで行う。
+`DXVK_QUAD_ANALYSIS_PATH` を指定すると、標準形状は `suggestion/unity-quad-*.conf` または `suggestion/unity-plane-*.conf`、汎用平面は `suggestion/plane-*.conf` にハッシュと計測値を保存する。標準 Quad のレポートを `debug-hide` に移すと、解析モードの実行中にシェーダーと形状が一致する描画を非表示にする。分割の承認には `d3d11.quadSubdivisionProfiles` を含むプロファイルを使う。
+
+標準形状のサンプリングは Quad と Plane それぞれ最大75 msに1回。ワーカーにはサンプルで参照された最大600頂点の座標だけを渡す。形状判定とファイル出力はワーカーで行う。
 
 従来の `True` は `full` と同じ。新しいキーを省略した場合は従来の `quadSubdivisionAnalyzePlanes = True` も使用できる。

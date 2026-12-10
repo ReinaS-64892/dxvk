@@ -703,9 +703,16 @@ namespace dxvk {
   }
 
 
-  std::shared_ptr<const D3D11QuadLiveProfiles> D3D11QuadAnalysis::liveProfiles() {
+  std::shared_ptr<const D3D11QuadLiveProfiles> D3D11QuadAnalysis::liveProfiles(uint64_t* revision) {
+    if (revision && *revision == m_profileRevision.load(std::memory_order_relaxed))
+      return nullptr;
+
     std::unique_lock lock(m_mutex, std::try_to_lock);
-    return lock ? m_liveProfiles : nullptr;
+    if (!lock)
+      return nullptr;
+    if (revision)
+      *revision = m_profileRevision.load(std::memory_order_relaxed);
+    return m_liveProfiles;
   }
 
 
@@ -859,7 +866,8 @@ namespace dxvk {
     m_reportedPlanes.insert(std::move(key));
     if (primitive) {
       Logger::info(str::format("D3D11 plane analysis: ", quadPrimitiveName(plane->primitive), ", VS ", vs, ", PS ", ps, ", geometry ", geometry,
-        plane->worldMeasured ? str::format(", span ", plane->span, " m, longest edge ", plane->longestEdge, " m")
+        plane->worldMeasured ? str::format(", longest side ", plane->longestSide, " m, span ", plane->span,
+                                           " m, longest triangle edge ", plane->longestEdge, " m")
                              : ", world size unavailable"));
       return;
     }
@@ -886,10 +894,12 @@ namespace dxvk {
     {
       std::lock_guard lock(m_mutex);
       m_liveProfiles = next;
+      m_profileRevision.fetch_add(1, std::memory_order_relaxed);
     }
     if (!m_directoryError)
       Logger::info(str::format("D3D11 quad analysis: profiles reloaded, verified ", next->verified.size(),
-        ", hidden ", next->hidden.size(), ", suggestions ", next->suggestions.size(), ", untarget ", next->untarget.size()));
+        ", hidden ", next->hidden.size(), ", hidden Quad reports ", next->hiddenQuads.size(),
+        ", suggestions ", next->suggestions.size(), ", untarget ", next->untarget.size()));
   }
 
 }

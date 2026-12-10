@@ -109,6 +109,12 @@ static void checkUnityPrimitives() {
   draw.vertices = snapshot(std::vector<Point>{ {-.5f,-.5f,0}, {.5f,-.5f,0}, {-.5f,.5f,0}, {.5f,.5f,0} });
   auto quad = probeQuadPlane(draw, Identity);
   assert(quad && quad->primitive == D3D11QuadPrimitive::Quad && quad->span > 1.4 && quad->triangles == 2);
+  assert(quad->longestSide == 1);
+  std::array<Point, 6> corners = { Point{-.5f,-.5f,0}, Point{.5f,-.5f,0}, Point{-.5f,.5f,0},
+                                   Point{-.5f,.5f,0}, Point{.5f,-.5f,0}, Point{.5f,.5f,0} };
+  assert(matchesQuadReport(corners.data(), quad->geometry));
+  std::swap(corners[0], corners[1]);
+  assert(!matchesQuadReport(corners.data(), quad->geometry));
   draw.vertices = snapshot(std::vector<Point>{ {-.5f,0,-.5f}, {.5f,0,-.5f}, {-.5f,0,.5f}, {.5f,0,.5f} });
   assert(!probeQuadPlane(draw, nullptr));
 }
@@ -142,6 +148,23 @@ static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
   std::filesystem::rename(directive, root / "verified-target" / directive.filename());
   verifiedOnly = profiles.read(error, true);
   assert(verifiedOnly && verifiedOnly->verified.size() == 1);
+
+  auto quadFile = root / "suggestion" / "existing-quad-report.conf";
+  {
+    std::ofstream stream(quadFile);
+    stream << "# Plane analysis report\n# Shape: Unity Quad\n# VS SHA-1: " << shaders[0].toString()
+           << "\n# PS SHA-1: " << shaders[1].toString() << "\n# Geometry SHA-1: " << plane.geometry.toString() << '\n';
+  }
+  live = profiles.read(error);
+  assert(live && live->hiddenQuads.empty());
+  auto hidden = root / "debug-hide" / quadFile.filename();
+  std::filesystem::rename(quadFile, hidden);
+  live = profiles.read(error);
+  assert(live && live->hiddenQuads.size() == 1 && live->hiddenQuads[0].shaders == shaders
+    && live->hiddenQuads[0].geometry == plane.geometry);
+  assert(profiles.read(error, true)->hiddenQuads.empty());
+  std::filesystem::rename(hidden, root / "verified-untarget" / hidden.filename());
+  assert(profiles.read(error)->hiddenQuads.empty());
 
   std::filesystem::remove_all(root);
 }

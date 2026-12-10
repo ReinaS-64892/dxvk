@@ -348,9 +348,10 @@ namespace dxvk {
       pResource->GetType(&resourceDim);
 
       if (resourceDim == D3D11_RESOURCE_DIMENSION_BUFFER) {
-        if (trackMappings) {
+        auto buffer = static_cast<D3D11Buffer*>(pResource);
+        if (trackMappings && buffer->HasPendingQuadUnmap()) {
           D3D10DeviceLock lock = LockContext();
-          subdivision->onUnmap(*static_cast<D3D11Buffer*>(pResource));
+          subdivision->onUnmap(*buffer);
         }
       } else if (m_mappedImageCount > 0) {
         D3D10DeviceLock lock = LockContext();

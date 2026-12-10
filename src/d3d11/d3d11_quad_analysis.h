@@ -53,7 +53,7 @@ namespace dxvk {
     void submit(std::shared_ptr<Candidate> candidate, Constants constants);
     void submitPlane(D3D11QuadPlaneDraw draw, const Pair& shaders, uint32_t slot, uint32_t byteOffset,
                      const std::optional<std::array<float, 16>>& model);
-    std::shared_ptr<const D3D11QuadLiveProfiles> liveProfiles();
+    std::shared_ptr<const D3D11QuadLiveProfiles> liveProfiles(uint64_t* revision = nullptr);
 
   private:
 
@@ -81,6 +81,7 @@ namespace dxvk {
     std::optional<D3D11QuadProfileDirectory> m_directories;
     bool m_verifiedOnly;
     std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;
+    std::atomic<uint64_t> m_profileRevision = { 0 };
     bool m_directoryError = false;
     std::shared_ptr<std::atomic<size_t>> m_budget = std::make_shared<std::atomic<size_t>>(0u);
     std::vector<std::shared_ptr<Candidate>> m_candidates;

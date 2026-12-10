@@ -41,11 +41,13 @@ namespace dxvk {
   enum class D3D11QuadPrimitive { None, Quad, Plane };
 
   const char* quadPrimitiveName(D3D11QuadPrimitive primitive);
+  bool matchesQuadReport(const std::array<float, 3>* positions, const Sha1Hash& geometry);
 
   struct D3D11QuadPlaneMeasurement {
     Sha1Hash geometry;
     double span = 0;
     double longestEdge = 0;
+    double longestSide = 0;
     uint32_t triangles = 0;
     uint32_t drawTriangles = 0;
     D3D11QuadPrimitive primitive = D3D11QuadPrimitive::None;

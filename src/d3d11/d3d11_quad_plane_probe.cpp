@@ -54,12 +54,12 @@ namespace dxvk {
     }
 
     template<size_t Cells>
-    bool matchesPrimitiveGrid(const std::vector<Position>& positions, size_t secondAxis, size_t depthAxis) {
+    bool matchesPrimitiveGrid(const Position* positions, size_t count, size_t secondAxis, size_t depthAxis) {
       constexpr float HalfWidth = float(Cells) / 2;
       constexpr float Tolerance = 0.0001f;
       std::array<uint8_t, Cells * Cells> triangles = { };
 
-      for (size_t i = 0; i < positions.size(); i += 3) {
+      for (size_t i = 0; i < count; i += 3) {
         std::array<int, 3> x, z;
         for (size_t j = 0; j < 3; j++) {
           const auto& p = positions[i + j];
@@ -129,6 +129,12 @@ namespace dxvk {
       case D3D11QuadPrimitive::Plane: return "Unity Plane";
       default: return "generic plane";
     }
+  }
+
+  bool matchesQuadReport(const std::array<float, 3>* positions, const Sha1Hash& geometry) {
+    constexpr size_t Count = D3D11QuadPlaneDraw::UnityQuadElements;
+    return matchesPrimitiveGrid<1>(positions, Count, 1, 2)
+        && Sha1Hash::compute(positions, Count * sizeof(*positions)) == geometry;
   }
 
   static D3D11QuadPlaneMeasurement measurePlane(const std::vector<std::array<float, 3>>& positions, const float* model) {
@@ -323,9 +329,9 @@ namespace dxvk {
     }
 
     auto primitive = D3D11QuadPrimitive::None;
-    if (possibleQuad && matchesPrimitiveGrid<1>(positions, 1, 2))
+    if (possibleQuad && matchesPrimitiveGrid<1>(positions.data(), positions.size(), 1, 2))
       primitive = D3D11QuadPrimitive::Quad;
-    if (possiblePlane && matchesPrimitiveGrid<10>(positions, 2, 1))
+    if (possiblePlane && matchesPrimitiveGrid<10>(positions.data(), positions.size(), 2, 1))
       primitive = D3D11QuadPrimitive::Plane;
     if ((!worldMeasured || draw.primitivesOnly) && primitive == D3D11QuadPrimitive::None)
       return { };
@@ -347,6 +353,9 @@ namespace dxvk {
         auto a = worldDifference(upper, lower, model);
         auto b = worldDifference(right, left, model);
         result.span = std::max(std::hypot(a[0], a[1], a[2]), std::hypot(b[0], b[1], b[2]));
+        auto u = worldDifference(right, lower, model);
+        auto v = worldDifference(upper, right, model);
+        result.longestSide = std::max(std::hypot(u[0], u[1], u[2]), std::hypot(v[0], v[1], v[2]));
         for (size_t i = 0; i < positions.size(); i += 3) {
           for (size_t j = 0; j < 3; j++) {
             auto edge = worldDifference(positions[i + j], positions[i + (j + 1) % 3], model);

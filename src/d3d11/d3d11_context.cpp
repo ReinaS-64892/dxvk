@@ -3571,10 +3571,10 @@ namespace dxvk {
       ApplyDirtyGraphicsBindings();
 
     if constexpr (!IsDeferred) {
-      if (auto* subdivision = m_parent->GetQuadSubdivision(); subdivision && subdivision->analyzesPlanes()) {
-        subdivision->inspectPlane(m_state,
-          { draw.vertexCount, draw.instanceCount, draw.firstVertex, 0, draw.firstInstance }, false);
-      }
+      if (auto* subdivision = m_parent->GetQuadSubdivision(); subdivision && subdivision->analyzesPlanes()
+       && subdivision->inspectPlane(m_state,
+          { draw.vertexCount, draw.instanceCount, draw.firstVertex, 0, draw.firstInstance }, false, m_quadStatisticsQueries != 0u))
+        return;
     }
 
     // Batch consecutive draws if there are no state changes
@@ -3604,8 +3604,8 @@ namespace dxvk {
 
     if constexpr (!IsDeferred) {
       if (auto* subdivision = m_parent->GetQuadSubdivision()) {
-        if (subdivision->analyzesPlanes())
-          subdivision->inspectPlane(m_state, draw, true);
+        if (subdivision->analyzesPlanes() && subdivision->inspectPlane(m_state, draw, true, m_quadStatisticsQueries != 0u))
+          return;
         auto result = subdivision->prepareDraw(*m_parent, m_state, draw, m_quadStatisticsQueries != 0u);
 
         if (result.hidden)
