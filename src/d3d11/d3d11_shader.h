@@ -255,6 +255,7 @@ namespace dxvk {
     Sha1Hash quadSignature = Sha1Digest();
     std::shared_ptr<const D3D11QuadShaderCode> quadAnalysisCode;
     std::optional<D3D11QuadTransform> quadTransform;
+    std::optional<D3D11QuadModel> quadPlaneModel;
 
     const D3D11CommonShader* GetCommonShader() const {
       return &m_shader;

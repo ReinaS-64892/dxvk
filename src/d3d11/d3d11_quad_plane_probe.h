@@ -10,6 +10,8 @@ namespace dxvk {
 
   struct D3D11QuadPlaneDraw {
     static constexpr uint32_t MaxElements = 1u << 18;
+    static constexpr uint32_t UnityQuadElements = 6;
+    static constexpr uint32_t UnityPlaneElements = 600;
 
     struct Snapshot {
       std::shared_ptr<const uint8_t[]> bytes;
@@ -33,7 +35,12 @@ namespace dxvk {
     uint32_t indexOffset = 0;
     uint32_t indexSize = 0;
     bool strip = false;
+    bool primitivesOnly = false;
   };
+
+  enum class D3D11QuadPrimitive { None, Quad, Plane };
+
+  const char* quadPrimitiveName(D3D11QuadPrimitive primitive);
 
   struct D3D11QuadPlaneMeasurement {
     Sha1Hash geometry;
@@ -41,6 +48,18 @@ namespace dxvk {
     double longestEdge = 0;
     uint32_t triangles = 0;
     uint32_t drawTriangles = 0;
+    D3D11QuadPrimitive primitive = D3D11QuadPrimitive::None;
+    bool worldMeasured = false;
+
+    const char* reportSizeSuffix() const {
+      if (!worldMeasured)
+        return "-local";
+      if (primitive == D3D11QuadPrimitive::None)
+        return "";
+      if (longestEdge >= 100)
+        return "-large-edge";
+      return span >= 100 ? "-wide" : "";
+    }
   };
 
   std::optional<D3D11QuadPlaneMeasurement> probeQuadPlane(const D3D11QuadPlaneDraw& draw, const float* model);

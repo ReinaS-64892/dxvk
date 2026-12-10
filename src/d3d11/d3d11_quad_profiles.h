@@ -41,7 +41,7 @@ namespace dxvk {
     explicit D3D11QuadProfileDirectory(std::filesystem::path root);
 
     bool create(std::error_code& error) const;
-    std::optional<D3D11QuadLiveProfiles> read(std::error_code& error) const;
+    std::optional<D3D11QuadLiveProfiles> read(std::error_code& error, bool verifiedOnly = false) const;
     bool suggest(const D3D11QuadProfile& profile, std::error_code& error) const;
     bool suggestPlane(const D3D11QuadPair& shaders, const D3D11QuadPlaneMeasurement& plane,
                       uint32_t slot, uint32_t byteOffset, std::error_code& error) const;

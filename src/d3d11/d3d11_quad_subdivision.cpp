@@ -241,9 +241,10 @@ namespace dxvk {
     m_cellSize(options.quadSubdivisionCellSize),
     m_maxSubdivisions(options.quadSubdivisionMaxSubdivisions),
     m_meshBudget(m_maxSubdivisions > StandardSubdivisionLimit ? LargeMeshBudget : StandardMeshBudget),
-    m_diagnostics(options.quadSubdivisionDiagnostics),
+    m_diagnostics(options.quadSubdivisionAnalyzeFull && options.quadSubdivisionDiagnostics),
     m_liveDirectories(!options.quadSubdivisionAnalysisPath.empty()),
-    m_analyzePlanes(options.quadSubdivisionAnalyzePlanes) {
+    m_analyze(options.quadSubdivisionAnalyze),
+    m_analyzeFull(options.quadSubdivisionAnalyzeFull) {
     std::string_view profiles = options.quadSubdivisionProfiles;
 
     while (!profiles.empty()) {
@@ -267,7 +268,7 @@ namespace dxvk {
     m_mappedProfiles = std::any_of(m_profiles.begin(), m_profiles.end(),
       [] (const Profile& p) { return p.mappedBuffers; });
 
-    std::string_view hidden = options.quadSubdivisionHide;
+    std::string_view hidden = m_analyze ? std::string_view(options.quadSubdivisionHide) : std::string_view();
     m_hideAll = hidden == "all";
 
     while (!m_hideAll && !hidden.empty()) {
@@ -288,7 +289,7 @@ namespace dxvk {
     if (m_hideAll || !m_hiddenPairs.empty())
       Logger::info("D3D11 quad subdivision: hiding matching position quads for diagnostics");
 
-    if (!options.quadSubdivisionCapture.empty()) {
+    if (m_analyze && !options.quadSubdivisionCapture.empty()) {
       std::array<Sha1Hash, 2> pair;
 
       if (!parseQuadPair(options.quadSubdivisionCapture, pair) || options.quadSubdivisionCapturePath.empty()) {
@@ -302,12 +303,11 @@ namespace dxvk {
       }
     }
 
-    if (options.quadSubdivisionAnalyze) {
+    if (m_analyze || m_liveDirectories) {
       try {
-        m_analysis = std::make_unique<D3D11QuadAnalysis>(options.quadSubdivisionAnalysisPath);
-        Logger::info("D3D11 quad analysis: background diagnostics enabled");
-        if (m_analyzePlanes)
-          Logger::info("D3D11 plane analysis: extended diagnostics enabled");
+        m_analysis = std::make_unique<D3D11QuadAnalysis>(options.quadSubdivisionAnalysisPath, !m_analyze);
+        if (m_analyze)
+          Logger::info(m_analyzeFull ? "D3D11 quad analysis: full mode" : "D3D11 quad analysis: primitive mode");
       } catch (const std::exception& e) {
         Logger::warn(str::format("D3D11 quad analysis: could not start worker: ", e.what()));
       } catch (const DxvkError& e) {
@@ -348,7 +348,7 @@ namespace dxvk {
   std::shared_ptr<uint8_t[]> D3D11QuadSubdivision::allocateSnapshot(size_t bytes) {
     auto budget = m_snapshotBytes;
     size_t used = budget->load(std::memory_order_relaxed);
-    size_t limit = m_analyzePlanes ? 192u << 20 : MaxSnapshotBytes;
+    size_t limit = m_analyze ? 192u << 20 : MaxSnapshotBytes;
     do {
       if (bytes > limit - used)
         return { };
@@ -378,8 +378,8 @@ namespace dxvk {
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
     constexpr UINT ReadOnlyFlags = GeometryFlags | D3D11_BIND_SHADER_RESOURCE;
     bool immutable = desc.Usage == D3D11_USAGE_IMMUTABLE && !(desc.BindFlags & ~GeometryFlags);
-    bool trackedDefault = (m_diagnostics || m_mappedProfiles || m_analysis) && desc.Usage == D3D11_USAGE_DEFAULT
-      && desc.ByteWidth <= (m_analyzePlanes ? 16u << 20 : MaxDefaultGeometryBufferBytes) && !(desc.BindFlags & ~ReadOnlyFlags);
+    bool trackedDefault = (m_diagnostics || m_mappedProfiles || m_liveDirectories || m_analyze) && desc.Usage == D3D11_USAGE_DEFAULT
+      && desc.ByteWidth <= (m_analyze ? 16u << 20 : MaxDefaultGeometryBufferBytes) && !(desc.BindFlags & ~ReadOnlyFlags);
     bool geometry = (immutable || trackedDefault) && (desc.BindFlags & GeometryFlags);
 
     if ((constant ? (m_profiles.empty() && !m_capturePair && !m_analysis) : !geometry) || desc.MiscFlags
@@ -435,8 +435,8 @@ namespace dxvk {
     const auto& desc = *buffer.Desc();
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
 
-    bool geometry = (m_diagnostics || m_analyzePlanes) && (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
-    bool constant = (m_capturePair || m_mappedProfiles || m_analysis) && desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER;
+    bool geometry = (m_diagnostics || m_analyze) && (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
+    bool constant = (m_capturePair || m_mappedProfiles || m_liveDirectories || m_analyze) && desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER;
 
     if (desc.Usage == D3D11_USAGE_DYNAMIC && !desc.MiscFlags && (geometry || constant)
      && (type == D3D11_MAP_WRITE_DISCARD || (type == D3D11_MAP_WRITE_NO_OVERWRITE && previouslyMapped)))
@@ -735,7 +735,7 @@ namespace dxvk {
 
   std::shared_ptr<const D3D11QuadShaderCode> D3D11QuadSubdivision::retainAnalysisCode(
           const void* bytecode, size_t size) {
-    return m_analysis ? m_analysis->retainCode(bytecode, size) : nullptr;
+    return m_analyzeFull && m_analysis ? m_analysis->retainCode(bytecode, size) : nullptr;
   }
 
 
@@ -803,7 +803,7 @@ namespace dxvk {
 
 
   void D3D11QuadSubdivision::analyzeConstants(const D3D11ContextState& state) {
-    if (!m_analysis)
+    if (!m_analyzeFull || !m_analysis)
       return;
 
     try {
@@ -965,10 +965,13 @@ namespace dxvk {
           const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw, bool indexed) {
     const auto& ia = state.ia;
     bool strip = ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-    if ((!strip && ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+    bool primitive = ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+      && (draw.indexCount == D3D11QuadPlaneDraw::UnityQuadElements
+       || draw.indexCount == D3D11QuadPlaneDraw::UnityPlaneElements);
+    if ((!primitive && !m_analyzeFull)
+     || (!strip && ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
      || draw.indexCount < 3 || draw.indexCount > D3D11QuadPlaneDraw::MaxElements
-     || draw.instanceCount != 1 || draw.firstInstance || (indexed && !strip && draw.indexCount == 6)
-     || !state.vs || !state.ps || state.hs || state.ds || state.gs
+     || !draw.instanceCount || !state.vs || !state.ps || state.hs || state.ds || state.gs
      || state.instances[D3D11ShaderType::eVertex].instanceCount)
       return;
 
@@ -977,7 +980,9 @@ namespace dxvk {
       return;
 
     const auto& transform = state.vs->quadTransform;
-    if (!transform) {
+    const auto* model = transform ? &static_cast<const D3D11QuadModel&>(*transform)
+      : state.vs->quadPlaneModel ? &*state.vs->quadPlaneModel : nullptr;
+    if (!model && !primitive) {
       ++m_planeMissingTransform;
       if (m_planeMissingTransform == 1 || !(m_planeMissingTransform % 131072))
         Logger::info(str::format("D3D11 plane analysis: draws without recognized transform ", m_planeMissingTransform));
@@ -985,13 +990,11 @@ namespace dxvk {
     }
 
     auto now = std::chrono::steady_clock::now();
-    if (now < m_nextPlaneSample)
+    auto& nextSample = primitive ? m_nextPrimitiveSample : m_nextPlaneSample;
+    if (now < nextSample)
       return;
 
     auto position = layout->GetInput(layout->quadPositionAttribute).attribute();
-    if (position.location != transform->positionRegister
-     || (transform->usesPositionW && position.format != VK_FORMAT_R32G32B32_SFLOAT))
-      return;
     const auto& vb = ia.vertexBuffers[position.binding];
     const auto& ib = ia.indexBuffer;
     if (!vb.buffer || !vb.stride || vb.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES
@@ -1006,28 +1009,40 @@ namespace dxvk {
         return;
     }
 
-    const auto& model = transform->model;
-    const auto& cb = state.cbv[D3D11ShaderType::eVertex].buffers[model.slot];
-    std::array<float, 16> matrix;
-    uint64_t offset = uint64_t(model.firstRegister) * 16u;
-    if (!cb.buffer || cb.buffer->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER
-     || offset + sizeof(matrix) > uint64_t(cb.constantBound) * 16u)
+    std::optional<std::array<float, 16>> matrix;
+    if (model && position.location == model->positionRegister
+     && (!model->usesPositionW || position.format == VK_FORMAT_R32G32B32_SFLOAT)) {
+      const auto& binding = model->model;
+      const auto& cb = state.cbv[D3D11ShaderType::eVertex].buffers[binding.slot];
+      size_t bytes = transform ? 16 * sizeof(float) : 32 * sizeof(float);
+      uint64_t offset = uint64_t(binding.firstRegister) * 16u;
+      if (cb.buffer && cb.buffer->Desc()->BindFlags == D3D11_BIND_CONSTANT_BUFFER
+       && offset + bytes <= uint64_t(cb.constantBound) * 16u) {
+        offset += uint64_t(cb.constantOffset) * 16u;
+        auto data = bufferData(*cb.buffer.ptr(), offset, bytes);
+        if (!data.data) {
+          auto mapped = mappedBufferData(*cb.buffer.ptr());
+          if (mapped.contains(offset, bytes))
+            data.data = mapped.data + offset;
+        }
+        if (data.data) {
+          std::array<float, 32> values;
+          std::memcpy(values.data(), data.data, bytes);
+          if (transform || isQuadModelInversePair(values.data()))
+            std::copy_n(values.begin(), 16, matrix.emplace().begin());
+        }
+      }
+    }
+
+    if (!matrix && !primitive)
       return;
 
-    offset += uint64_t(cb.constantOffset) * 16u;
-    auto data = bufferData(*cb.buffer.ptr(), offset, sizeof(matrix));
-    if (!data.data) {
-      auto mapped = mappedBufferData(*cb.buffer.ptr());
-      if (!mapped.data || !mapped.contains(offset, sizeof(matrix)))
-        return;
-      data.data = mapped.data + offset;
-    }
-    std::memcpy(matrix.data(), data.data, sizeof(matrix));
-
     auto pack = [] (uint32_t a, uint32_t b) { return (uint64_t(a) << 32) | b; };
-    uint64_t basis = 0;
-    for (size_t i = 0; i < 12; i++)
-      basis = (basis * 1099511628211ull) ^ bitCast<uint32_t>(matrix[i]);
+    uint64_t basis = matrix ? 1 : 0;
+    if (matrix) {
+      for (size_t i = 0; i < 12; i++)
+        basis = (basis * 1099511628211ull) ^ bitCast<uint32_t>((*matrix)[i]);
+    }
     PlaneKey key = { vb.buffer->GetCookie(), indexed ? ib.buffer->GetCookie() : 0,
       pack(draw.firstIndex, draw.indexCount), pack(uint32_t(draw.vertexOffset), indexed ? ib.offset : 0),
       pack(vb.offset, vb.stride), pack(position.offset, uint32_t(ia.primitiveTopology)),
@@ -1038,13 +1053,14 @@ namespace dxvk {
         return;
     }
     m_planeHistory[m_planeCursor++ % m_planeHistory.size()] = { key, now + std::chrono::seconds(15) };
-    m_nextPlaneSample = now + std::chrono::milliseconds(25);
+    nextSample = now + std::chrono::milliseconds(25);
 
     D3D11QuadPlaneDraw sample;
     sample.first = draw.firstIndex;
     sample.baseVertex = draw.vertexOffset;
     sample.count = draw.indexCount;
     sample.strip = strip;
+    sample.primitivesOnly = !m_analyzeFull;
     sample.vertexOffset = vb.offset + position.offset;
     sample.stride = vb.stride;
     uint64_t vertexStart = sample.vertexOffset;
@@ -1063,17 +1079,20 @@ namespace dxvk {
     if (!indexed || sample.indices.bytes)
       sample.vertices = planeSnapshot(*vb.buffer.ptr(), vertexStart, vertexBytes);
 
-    ++m_planeAttempts;
+    auto& attempts = primitive ? m_primitiveAttempts : m_planeAttempts;
+    auto& missing = primitive ? m_primitiveMissingGeometry : m_planeMissingGeometry;
+    ++attempts;
     if (sample.vertices.bytes) {
-      m_analysis->submitPlane(std::move(sample), { state.vs->quadDigest, state.ps->quadDigest }, model.slot,
-                              model.firstRegister * 16u, matrix);
+      m_analysis->submitPlane(std::move(sample), { state.vs->quadDigest, state.ps->quadDigest },
+                              matrix ? model->model.slot : 0, matrix ? model->model.firstRegister * 16u : 0, matrix);
     } else {
-      ++m_planeMissingGeometry;
+      ++missing;
     }
 
-    if (!(m_planeAttempts % 256)) {
+    if (attempts == 1 || !(attempts % 256)) {
       Logger::info(str::format("D3D11 plane analysis: sampled draws ", m_planeAttempts,
-        ", missing geometry ", m_planeMissingGeometry, ", draws without recognized transform ", m_planeMissingTransform));
+        ", missing geometry ", m_planeMissingGeometry, ", draws without recognized transform ", m_planeMissingTransform,
+        ", primitive-sized draws ", m_primitiveAttempts, ", primitive missing geometry ", m_primitiveMissingGeometry));
     }
   }
 
@@ -1118,19 +1137,11 @@ namespace dxvk {
     auto contains = [&] (const auto& pairs) {
       return std::find(pairs.begin(), pairs.end(), pair) != pairs.end();
     };
-    bool hide = m_hideAll || contains(m_hiddenPairs) || (m_liveProfiles && contains(m_liveProfiles->hidden));
+    bool hide = m_analyze && (m_hideAll || contains(m_hiddenPairs) || (m_liveProfiles && contains(m_liveProfiles->hidden)));
     if ((m_diagnostics || hide) && probePositions(state, draw, hide)) {
       count(&Counters::hidden);
       return { { }, true };
     }
-
-    auto* layout = ia.inputLayout.ptr();
-    const auto& ib = ia.indexBuffer;
-
-    if (!layout || layout->GetBindingCount() != 1u || !ib.buffer
-     || layout->quadSignature != state.vs->quadSignature
-     || (ib.format != DXGI_FORMAT_R16_UINT && ib.format != DXGI_FORMAT_R32_UINT))
-      return unsupported(&Counters::layoutUnsupported);
 
     auto find = [&] (const std::vector<Profile>& profiles) -> const Profile* {
       auto item = std::find_if(profiles.begin(), profiles.end(), [&] (const Profile& profile) {
@@ -1140,13 +1151,21 @@ namespace dxvk {
     };
     auto profile = m_liveProfiles ? find(m_liveProfiles->verified) : nullptr;
     bool inactive = m_liveProfiles && (contains(m_liveProfiles->suggestions) || contains(m_liveProfiles->untarget));
-    if (!profile && !inactive)
+    if (!profile && !inactive && (m_analyze || !m_liveDirectories))
       profile = find(m_profiles);
     if (hide)
       profile = nullptr;
 
-    if (!profile && !m_diagnostics && !m_analysis)
+    if (!profile && !m_analyzeFull)
       return { };
+
+    auto* layout = ia.inputLayout.ptr();
+    const auto& ib = ia.indexBuffer;
+
+    if (!layout || layout->GetBindingCount() != 1u || !ib.buffer
+     || layout->quadSignature != state.vs->quadSignature
+     || (ib.format != DXGI_FORMAT_R16_UINT && ib.format != DXGI_FORMAT_R32_UINT))
+      return unsupported(&Counters::layoutUnsupported);
 
     auto binding = layout->GetInput(layout->GetAttributeCount()).binding();
     const auto& vb = ia.vertexBuffers[binding.binding];

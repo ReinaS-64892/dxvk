@@ -206,12 +206,14 @@ namespace dxvk {
     return true;
   }
 
-  std::optional<D3D11QuadLiveProfiles> D3D11QuadProfileDirectory::read(std::error_code& error) const {
+  std::optional<D3D11QuadLiveProfiles> D3D11QuadProfileDirectory::read(std::error_code& error, bool verifiedOnly) const {
     if (!create(error))
       return { };
 
     D3D11QuadLiveProfiles result;
     for (auto folder : Folders) {
+      if (verifiedOnly && folder.role != Role::Verified)
+        continue;
       if (!readFolder(m_root, folder, result, error))
         return { };
     }
@@ -247,12 +249,21 @@ namespace dxvk {
     auto ps = shaders[1].toString();
     auto geometry = plane.geometry.toString();
     std::ostringstream contents;
+    auto primitive = plane.primitive != D3D11QuadPrimitive::None;
     contents << "# Plane analysis report\n"
-             << "# VS SHA-1: " << vs << "\n# PS SHA-1: " << ps << "\n# Geometry SHA-1: " << geometry
-             << "\n# Model transform: b" << slot << ", byte offset " << byteOffset
-             << "\n# Planar triangles: " << plane.triangles << " / " << plane.drawTriangles
-             << "\n# Measured span (m): " << plane.span << "\n# Longest source edge (m): " << plane.longestEdge << '\n';
-    return writeSuggestion("plane-" + vs + "-" + ps + "-" + geometry + ".conf", contents.str(), error);
+             << "# Shape: " << quadPrimitiveName(plane.primitive)
+             << "\n# VS SHA-1: " << vs << "\n# PS SHA-1: " << ps << "\n# Geometry SHA-1: " << geometry
+             << "\n# Planar triangles: " << plane.triangles << " / " << plane.drawTriangles << '\n';
+    if (plane.worldMeasured) {
+      contents << "# Model transform: b" << slot << ", byte offset " << byteOffset
+               << "\n# Measured span (m): " << plane.span << "\n# Longest source edge (m): " << plane.longestEdge << '\n';
+    } else {
+      contents << "# World size unavailable\n";
+    }
+    const char* prefix = plane.primitive == D3D11QuadPrimitive::Quad ? "unity-quad-"
+                       : primitive ? "unity-plane-" : "plane-";
+    return writeSuggestion(prefix + vs + "-" + ps + "-" + geometry + plane.reportSizeSuffix() + ".conf",
+      contents.str(), error);
   }
 
   bool D3D11QuadProfileDirectory::writeSuggestion(

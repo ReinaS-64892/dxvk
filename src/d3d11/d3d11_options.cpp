@@ -1,4 +1,5 @@
 #include "../util/util_math.h"
+#include "../util/util_string.h"
 
 #include "d3d11_options.h"
 
@@ -73,9 +74,14 @@ namespace dxvk {
     }
 
     this->quadSubdivisionAnalysisPath = env::getEnvVar("DXVK_QUAD_ANALYSIS_PATH");
-    this->quadSubdivisionAnalyzePlanes = config.getOption<bool>("d3d11.quadSubdivisionAnalyzePlanes", false);
-    this->quadSubdivisionAnalyze = config.getOption<bool>("d3d11.quadSubdivisionAnalyze", false)
-                               || !this->quadSubdivisionAnalysisPath.empty() || this->quadSubdivisionAnalyzePlanes;
+    auto analysis = str::tolower(config.getOption<std::string>("d3d11.quadSubdivisionAnalyze", ""));
+    if (analysis.empty())
+      analysis = config.getOption<bool>("d3d11.quadSubdivisionAnalyzePlanes", false) ? "full" : "off";
+
+    this->quadSubdivisionAnalyzeFull = analysis == "full" || analysis == "true";
+    this->quadSubdivisionAnalyze = this->quadSubdivisionAnalyzeFull || analysis == "primitive";
+    if (!this->quadSubdivisionAnalyze && analysis != "off" && analysis != "false")
+      Logger::warn("D3D11: quadSubdivisionAnalyze expects off, primitive or full");
 
     // Clamp LOD bias so that people don't abuse this in unintended ways
     this->samplerLodBias = dxvk::fclamp(this->samplerLodBias, -2.0f, 1.0f);

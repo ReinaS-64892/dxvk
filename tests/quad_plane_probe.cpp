@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -60,6 +61,58 @@ static void checkStrip() {
   assert(!probeQuadPlane(draw, Identity));
 }
 
+static void checkUnityPrimitives() {
+  D3D11QuadPlaneDraw draw;
+  draw.stride = sizeof(Point);
+  draw.indexSize = 2;
+  draw.count = D3D11QuadPlaneDraw::UnityPlaneElements;
+  draw.primitivesOnly = true;
+
+  std::vector<Point> grid;
+  std::vector<uint16_t> indices;
+  for (int z = -5; z <= 5; z++)
+    for (int x = -5; x <= 5; x++)
+      grid.push_back({ float(x), 0, float(z) });
+  for (uint16_t z = 0; z < 10; z++) {
+    for (uint16_t x = 0; x < 10; x++) {
+      uint16_t a = 11 * z + x, b = a + 1, c = a + 11, d = c + 1;
+      if ((x + z) % 2)
+        indices.insert(indices.end(), { a, c, b, b, c, d });
+      else
+        indices.insert(indices.end(), { a, d, b, a, c, d });
+    }
+  }
+  draw.vertices = snapshot(grid);
+  draw.indices = snapshot(indices);
+
+  auto local = probeQuadPlane(draw, nullptr);
+  assert(local && local->primitive == D3D11QuadPrimitive::Plane && !local->worldMeasured);
+  assert(local->triangles == 200);
+  assert(std::string_view(local->reportSizeSuffix()) == "-local");
+  const float scaled[] = { 120,0,0,0, 0,1,0,0, 0,0,20,0, 0,0,0,1 };
+  auto world = probeQuadPlane(draw, scaled);
+  assert(world && world->primitive == D3D11QuadPrimitive::Plane && world->worldMeasured);
+  assert(world->span > 1216 && world->span < 1217 && world->longestEdge > 120 && world->longestEdge < 122);
+  assert(std::string_view(world->reportSizeSuffix()) == "-large-edge");
+
+  auto damaged = indices;
+  std::copy_n(damaged.begin(), 3, damaged.begin() + 3);
+  draw.indices = snapshot(damaged);
+  assert(!probeQuadPlane(draw, nullptr) && !probeQuadPlane(draw, scaled));
+  draw.primitivesOnly = false;
+  auto generic = probeQuadPlane(draw, scaled);
+  assert(generic && generic->primitive == D3D11QuadPrimitive::None && generic->span >= 100);
+
+  draw.count = D3D11QuadPlaneDraw::UnityQuadElements;
+  draw.primitivesOnly = true;
+  draw.indices = snapshot(std::vector<uint16_t>{ 0,1,2, 2,1,3 });
+  draw.vertices = snapshot(std::vector<Point>{ {-.5f,-.5f,0}, {.5f,-.5f,0}, {-.5f,.5f,0}, {.5f,.5f,0} });
+  auto quad = probeQuadPlane(draw, Identity);
+  assert(quad && quad->primitive == D3D11QuadPrimitive::Quad && quad->span > 1.4 && quad->triangles == 2);
+  draw.vertices = snapshot(std::vector<Point>{ {-.5f,0,-.5f}, {.5f,0,-.5f}, {-.5f,0,.5f}, {.5f,0,.5f} });
+  assert(!probeQuadPlane(draw, nullptr));
+}
+
 static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
   auto root = std::filesystem::temp_directory_path() /
     ("dxvk-plane-probe-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -78,10 +131,23 @@ static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
   auto live = profiles.read(error);
   assert(live && live->verified.empty());
   assert(profiles.suggestPlane(shaders, plane, 2, 0, error) && !std::filesystem::exists(file));
+
+  D3D11QuadProfile profile = { shaders, 2, 0, true };
+  assert(profiles.suggest(profile, error));
+  auto directive = std::filesystem::directory_iterator(root / "suggestion")->path();
+  live = profiles.read(error);
+  assert(live && live->suggestions.size() == 1);
+  auto verifiedOnly = profiles.read(error, true);
+  assert(verifiedOnly && verifiedOnly->suggestions.empty() && verifiedOnly->verified.empty());
+  std::filesystem::rename(directive, root / "verified-target" / directive.filename());
+  verifiedOnly = profiles.read(error, true);
+  assert(verifiedOnly && verifiedOnly->verified.size() == 1);
+
   std::filesystem::remove_all(root);
 }
 
 int main() {
   checkSuggestion(checkTiledPlane());
   checkStrip();
+  checkUnityPrimitives();
 }

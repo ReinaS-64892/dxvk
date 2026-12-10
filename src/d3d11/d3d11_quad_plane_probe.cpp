@@ -53,6 +53,51 @@ namespace dxvk {
       return std::all_of(p.begin(), p.end(), [] (float f) { return std::isfinite(f); });
     }
 
+    template<size_t Cells>
+    bool matchesPrimitiveGrid(const std::vector<Position>& positions, size_t secondAxis, size_t depthAxis) {
+      constexpr float HalfWidth = float(Cells) / 2;
+      constexpr float Tolerance = 0.0001f;
+      std::array<uint8_t, Cells * Cells> triangles = { };
+
+      for (size_t i = 0; i < positions.size(); i += 3) {
+        std::array<int, 3> x, z;
+        for (size_t j = 0; j < 3; j++) {
+          const auto& p = positions[i + j];
+          if (!finite(p) || std::abs(p[depthAxis]) > Tolerance
+           || std::abs(p[0]) > HalfWidth + Tolerance || std::abs(p[secondAxis]) > HalfWidth + Tolerance)
+            return false;
+
+          x[j] = int(std::round(p[0] + HalfWidth));
+          z[j] = int(std::round(p[secondAxis] + HalfWidth));
+          if (std::abs(p[0] + HalfWidth - x[j]) > Tolerance || std::abs(p[secondAxis] + HalfWidth - z[j]) > Tolerance)
+            return false;
+        }
+
+        int left = *std::min_element(x.begin(), x.end());
+        int bottom = *std::min_element(z.begin(), z.end());
+        if (left == int(Cells) || bottom == int(Cells))
+          return false;
+
+        uint32_t corners = 0;
+        for (size_t j = 0; j < 3; j++) {
+          int dx = x[j] - left, dz = z[j] - bottom;
+          if (dx > 1 || dz > 1)
+            return false;
+          corners |= 1u << (dx + 2 * dz);
+        }
+
+        auto& cell = triangles[bottom * Cells + left];
+        if (corners != 0x7 && corners != 0xe && corners != 0xb && corners != 0xd)
+          return false;
+        uint32_t shared = cell & corners;
+        if (cell && ((cell | corners) != 0xf || (shared != 0x6 && shared != 0x9)))
+          return false;
+        cell = cell ? 0xf : corners;
+      }
+
+      return std::all_of(triangles.begin(), triangles.end(), [] (uint8_t cell) { return cell == 0xf; });
+    }
+
     struct Edge {
       Position a;
       Position b;
@@ -76,6 +121,14 @@ namespace dxvk {
       std::array<Point, 4> extrema = { };
     };
 
+  }
+
+  const char* quadPrimitiveName(D3D11QuadPrimitive primitive) {
+    switch (primitive) {
+      case D3D11QuadPrimitive::Quad: return "Unity Quad";
+      case D3D11QuadPrimitive::Plane: return "Unity Plane";
+      default: return "generic plane";
+    }
   }
 
   static D3D11QuadPlaneMeasurement measurePlane(const std::vector<std::array<float, 3>>& positions, const float* model) {
@@ -183,6 +236,7 @@ namespace dxvk {
 
     D3D11QuadPlaneMeasurement result;
     result.drawTriangles = uint32_t(count);
+    result.worldMeasured = true;
 
     for (size_t i = 0; i < components.size(); i++) {
       const auto& component = components[i];
@@ -210,17 +264,17 @@ namespace dxvk {
       }
     }
 
-    if (result.span >= 100.0)
-      result.geometry = Sha1Hash::compute(positions.data(), positions.size() * sizeof(positions[0]));
-
     return result;
   }
 
 
   std::optional<D3D11QuadPlaneMeasurement> probeQuadPlane(const D3D11QuadPlaneDraw& draw, const float* model) {
-    if (!std::all_of(model, model + 16, [] (float value) { return std::isfinite(value); })
-     || model[3] != 0 || model[7] != 0 || model[11] != 0 || model[15] != 1
-     || !draw.stride || draw.count < 3 || draw.count > D3D11QuadPlaneDraw::MaxElements
+    bool worldMeasured = model && std::all_of(model, model + 16, [] (float value) { return std::isfinite(value); })
+      && model[3] == 0 && model[7] == 0 && model[11] == 0 && model[15] == 1;
+    bool possibleQuad = !draw.strip && draw.count == D3D11QuadPlaneDraw::UnityQuadElements;
+    bool possiblePlane = !draw.strip && draw.count == D3D11QuadPlaneDraw::UnityPlaneElements;
+    if ((!worldMeasured && !possibleQuad && !possiblePlane) || !draw.stride
+     || draw.count < 3 || draw.count > D3D11QuadPlaneDraw::MaxElements
      || (draw.indexSize && draw.indexSize != 2 && draw.indexSize != 4))
       return { };
 
@@ -268,7 +322,44 @@ namespace dxvk {
       }
     }
 
-    return measurePlane(positions, model);
+    auto primitive = D3D11QuadPrimitive::None;
+    if (possibleQuad && matchesPrimitiveGrid<1>(positions, 1, 2))
+      primitive = D3D11QuadPrimitive::Quad;
+    if (possiblePlane && matchesPrimitiveGrid<10>(positions, 2, 1))
+      primitive = D3D11QuadPrimitive::Plane;
+    if ((!worldMeasured || draw.primitivesOnly) && primitive == D3D11QuadPrimitive::None)
+      return { };
+
+    D3D11QuadPlaneMeasurement result;
+    if (worldMeasured && primitive == D3D11QuadPrimitive::None)
+      result = measurePlane(positions, model);
+    if (primitive != D3D11QuadPrimitive::None) {
+      result.primitive = primitive;
+      result.worldMeasured = worldMeasured;
+      result.triangles = result.drawTriangles = uint32_t(positions.size() / 3);
+      if (worldMeasured) {
+        bool quad = primitive == D3D11QuadPrimitive::Quad;
+        float h = quad ? 0.5f : 5.0f;
+        Position upper = { h, quad ? h : 0, quad ? 0 : h };
+        Position lower = { -h, quad ? -h : 0, quad ? 0 : -h };
+        Position right = { h, lower[1], lower[2] };
+        Position left = { -h, upper[1], upper[2] };
+        auto a = worldDifference(upper, lower, model);
+        auto b = worldDifference(right, left, model);
+        result.span = std::max(std::hypot(a[0], a[1], a[2]), std::hypot(b[0], b[1], b[2]));
+        for (size_t i = 0; i < positions.size(); i += 3) {
+          for (size_t j = 0; j < 3; j++) {
+            auto edge = worldDifference(positions[i + j], positions[i + (j + 1) % 3], model);
+            result.longestEdge = std::max(result.longestEdge, std::hypot(edge[0], edge[1], edge[2]));
+          }
+        }
+      }
+    }
+
+    if (primitive != D3D11QuadPrimitive::None || result.span >= 100.0)
+      result.geometry = Sha1Hash::compute(positions.data(), positions.size() * sizeof(positions[0]));
+
+    return result;
   }
 
 }

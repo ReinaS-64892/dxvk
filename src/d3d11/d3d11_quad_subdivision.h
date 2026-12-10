@@ -62,7 +62,7 @@ namespace dxvk {
     }
 
     bool observesMappedBuffers() const {
-      return m_diagnostics || m_mappedProfiles || m_analysis;
+      return m_diagnostics || m_mappedProfiles || m_liveDirectories || analyzesPlanes();
     }
 
     void onMap(D3D11Buffer& buffer, D3D11_MAP type);
@@ -76,7 +76,7 @@ namespace dxvk {
     void inspectPlane(const D3D11ContextState& state, const VkDrawIndexedIndirectCommand& draw, bool indexed);
 
     bool analyzesPlanes() const {
-      return m_analyzePlanes && m_analysis;
+      return m_analyze && m_analysis;
     }
 
     DrawResult prepareDraw(D3D11Device& device, const D3D11ContextState& state,
@@ -153,7 +153,8 @@ namespace dxvk {
     size_t m_meshBudget;
     bool m_diagnostics;
     bool m_liveDirectories;
-    bool m_analyzePlanes;
+    bool m_analyze;
+    bool m_analyzeFull;
     bool m_hideAll = false;
     bool m_mappedProfiles = false;
     std::vector<std::array<Sha1Hash, 2>> m_hiddenPairs;
@@ -187,7 +188,10 @@ namespace dxvk {
     uint64_t m_planeAttempts = 0;
     uint64_t m_planeMissingGeometry = 0;
     uint64_t m_planeMissingTransform = 0;
+    uint64_t m_primitiveAttempts = 0;
+    uint64_t m_primitiveMissingGeometry = 0;
     std::chrono::steady_clock::time_point m_nextPlaneSample = { };
+    std::chrono::steady_clock::time_point m_nextPrimitiveSample = { };
 
     std::shared_ptr<uint8_t[]> allocateSnapshot(size_t bytes);
     D3D11QuadPlaneDraw::Snapshot planeSnapshot(const D3D11Buffer& buffer, uint64_t offset, size_t size);

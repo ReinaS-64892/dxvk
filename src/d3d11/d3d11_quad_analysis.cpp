@@ -60,9 +60,9 @@ namespace dxvk {
     }
 
 
-    bool constantVector(const Operand& op) {
+    bool constantVector(const Operand& op, uint8_t swizzleMask) {
       return direct(op, RegisterType::eCbv, 2u) && !op.getModifiers()
-          && uint8_t(op.getSwizzle()) == IdentitySwizzle;
+          && (uint8_t(op.getSwizzle()) & swizzleMask) == (IdentitySwizzle & swizzleMask);
     }
 
 
@@ -74,10 +74,11 @@ namespace dxvk {
 
 
     // Match one vector-by-scalar term, in either source-operand order.
-    const Operand* matrixVector(const Instruction& instruction, RegisterType type, uint32_t input, Component c) {
+    const Operand* matrixVector(const Instruction& instruction, RegisterType type, uint32_t input,
+            Component c, uint8_t swizzleMask) {
       for (uint32_t i = 0; i < 2; i++) {
         if (componentSource(instruction.getSrc(i), type, input, c)
-         && constantVector(instruction.getSrc(1u - i)))
+         && constantVector(instruction.getSrc(1u - i), swizzleMask))
           return &instruction.getSrc(1u - i);
       }
 
@@ -94,25 +95,34 @@ namespace dxvk {
 
 
     std::optional<Matrix> multiplyMatrix(
-            const Instruction* ops, RegisterType type, uint32_t input, bool implicitW) {
+            const Instruction* ops, RegisterType type, uint32_t input, bool implicitW, bool xyzOnly = false) {
       if (!operation(ops[0], OpCode::eMul, 2)
        || !operation(ops[1], OpCode::eMad, 3) || !operation(ops[2], OpCode::eMad, 3))
         return { };
 
       uint32_t temporary = ops[0].getDst(0).getIndex(0);
+      uint8_t swizzleMask = xyzOnly ? 0x3f : 0xff;
+      uint8_t writeMask = xyzOnly ? 0x7 : 0xf;
+      auto destination = [writeMask] (const Operand& op, RegisterType reg, uint32_t index) {
+        return direct(op, reg, 1u) && op.getIndex(0) == index
+            && (uint8_t(op.getWriteMask()) & writeMask) == writeMask && !op.getModifiers();
+      };
+      auto accumulator = [temporary, swizzleMask] (const Operand& op) {
+        return direct(op, RegisterType::eTemp, 1u) && op.getIndex(0) == temporary && !op.getModifiers()
+            && (uint8_t(op.getSwizzle()) & swizzleMask) == (IdentitySwizzle & swizzleMask);
+      };
 
       if ((type == RegisterType::eTemp && input == temporary)
-       || !fullRegister(ops[0].getDst(0), RegisterType::eTemp, temporary)
-       || !fullRegister(ops[1].getDst(0), RegisterType::eTemp, temporary)
-       || !fullRegister(ops[2].getDst(0), RegisterType::eTemp, temporary)
-       || !fullSource(ops[1].getSrc(2), RegisterType::eTemp, temporary)
-       || !fullSource(ops[2].getSrc(2), RegisterType::eTemp, temporary))
+       || !destination(ops[0].getDst(0), RegisterType::eTemp, temporary)
+       || !destination(ops[1].getDst(0), RegisterType::eTemp, temporary)
+       || !destination(ops[2].getDst(0), RegisterType::eTemp, temporary)
+       || !accumulator(ops[1].getSrc(2)) || !accumulator(ops[2].getSrc(2)))
         return { };
 
       std::array<const Operand*, 3> columns = { };
       for (size_t i = 0; i < columns.size(); i++) {
         for (size_t axis = 0; axis < columns.size(); axis++) {
-          if (auto column = matrixVector(ops[i], type, input, Component(axis))) {
+          if (auto column = matrixVector(ops[i], type, input, Component(axis), swizzleMask)) {
             if (columns[axis])
               return { };
             columns[axis] = column;
@@ -137,13 +147,12 @@ namespace dxvk {
 
       if (implicitW && operation(ops[3], OpCode::eAdd, 2)) {
         for (uint32_t i = 0; i < 2; i++) {
-          if (fullSource(ops[3].getSrc(i), RegisterType::eTemp, temporary)
-           && constantVector(ops[3].getSrc(1u - i)))
+          if (accumulator(ops[3].getSrc(i)) && constantVector(ops[3].getSrc(1u - i), swizzleMask))
             w = &ops[3].getSrc(1u - i);
         }
       } else if (operation(ops[3], OpCode::eMad, 3)
-              && fullSource(ops[3].getSrc(2), RegisterType::eTemp, temporary)) {
-        w = matrixVector(ops[3], type, input, Component::eW);
+              && accumulator(ops[3].getSrc(2))) {
+        w = matrixVector(ops[3], type, input, Component::eW, swizzleMask);
       }
 
       if (!w || w->getIndex(0) != slot || w->getIndex(1) != first + 3u)
@@ -152,8 +161,8 @@ namespace dxvk {
       const auto& dst = ops[3].getDst(0);
       uint32_t output = dst.getIndex(0);
 
-      if (!fullRegister(dst, RegisterType::eTemp, output)
-       && !fullRegister(dst, RegisterType::eOutput, output))
+      if (!destination(dst, RegisterType::eTemp, output)
+       && !destination(dst, RegisterType::eOutput, output))
         return { };
 
       return Matrix { slot, first, output, ops[3].getOpToken().getOpCode() == OpCode::eMad };
@@ -219,8 +228,8 @@ namespace dxvk {
             }
 
             if (producesClip) {
-              D3D11QuadTransform transform = { { model->slot, model->firstRegister },
-                                               { projection->slot, projection->firstRegister }, position, model->usesInputW };
+              D3D11QuadTransform transform = { { { model->slot, model->firstRegister }, position, model->usesInputW },
+                                               { projection->slot, projection->firstRegister } };
               if (result && !(*result == transform))
                 return { };
 
@@ -232,6 +241,27 @@ namespace dxvk {
           if (writes(ops[j], RegisterType::eTemp, model->output))
             break;
         }
+      }
+
+      return result;
+    }
+
+
+    // For diagnostics, an adjacent inverse in the bound buffer can
+    // corroborate a model transform even when the clip path is unrecognized.
+    std::optional<D3D11QuadModel> findPlaneModel(const std::vector<Instruction>& ops, uint32_t position) {
+      std::optional<D3D11QuadModel> result;
+
+      for (size_t i = 0; i + 3 < ops.size(); i++) {
+        auto matrix = multiplyMatrix(&ops[i], RegisterType::eInput, position, true, true);
+        if (!matrix || matrix->slot >= std::tuple_size_v<D3D11QuadAnalysis::Constants>)
+          continue;
+
+        D3D11QuadModel candidate = { { matrix->slot, matrix->firstRegister }, position, matrix->usesInputW };
+        if (result && !(*result == candidate))
+          return { };
+
+        result = candidate;
       }
 
       return result;
@@ -469,27 +499,8 @@ namespace dxvk {
         return -1;
 
       const float* model = constants.data() + offset;
-      const float* inverse = model + 16;
-
-      if (!std::all_of(model, inverse + 16, [] (float f) { return std::isfinite(f); }))
+      if (!isQuadModelInversePair(model))
         return -1;
-
-      for (auto* matrix : { model, inverse }) {
-        if (matrix[3] != 0 || matrix[7] != 0 || matrix[11] != 0 || matrix[15] != 1)
-          return -1;
-      }
-
-      for (size_t column = 0; column < 4; column++) {
-        for (size_t row = 0; row < 4; row++) {
-          double product = 0;
-
-          for (size_t i = 0; i < 4; i++)
-            product += double(model[4*i + row]) * inverse[4*column + i];
-
-          if (std::abs(product - double(column == row)) > 0.001)
-            return -1;
-        }
-      }
 
       return std::max(std::hypot(double(model[0]), double(model[1]), double(model[2])),
                     std::hypot(double(model[4]), double(model[5]), double(model[6])));
@@ -498,7 +509,38 @@ namespace dxvk {
   }
 
 
-  std::optional<D3D11QuadTransform> findQuadTransform(const void* bytecode, size_t size, bool* affine) {
+  bool isQuadModelInversePair(const float* model) {
+    const float* inverse = model + 16;
+
+    if (!std::all_of(model, inverse + 16, [] (float f) { return std::isfinite(f); }))
+      return false;
+
+    for (auto* matrix : { model, inverse }) {
+      if (matrix[3] != 0 || matrix[7] != 0 || matrix[11] != 0 || matrix[15] != 1)
+        return false;
+    }
+
+    for (size_t column = 0; column < 4; column++) {
+      for (size_t row = 0; row < 4; row++) {
+        double product = 0;
+
+        for (size_t i = 0; i < 4; i++)
+          product += double(model[4*i + row]) * inverse[4*column + i];
+
+        if (std::abs(product - double(column == row)) > 0.001)
+          return false;
+      }
+    }
+
+    return true;
+  }
+
+
+  std::optional<D3D11QuadTransform> findQuadTransform(const void* bytecode, size_t size,
+          bool* affine, std::optional<D3D11QuadModel>* planeModel) {
+    if (planeModel)
+      planeModel->reset();
+
     Container container(bytecode, size);
     Signature input(container.getInputSignatureChunk());
     Signature output(container.getOutputSignatureChunk());
@@ -521,8 +563,11 @@ namespace dxvk {
 
     auto transform = findModelMatrix(ops, uint32_t(position->getRegisterIndex()), uint32_t(clip->getRegisterIndex()));
     if (!transform || transform->model.slot >= std::tuple_size_v<D3D11QuadAnalysis::Constants>
-     || transform->projection.slot >= std::tuple_size_v<D3D11QuadAnalysis::Constants>)
+     || transform->projection.slot >= std::tuple_size_v<D3D11QuadAnalysis::Constants>) {
+      if (planeModel)
+        *planeModel = findPlaneModel(ops, uint32_t(position->getRegisterIndex()));
       return { };
+    }
 
     if (affine)
       *affine = vertexIsAffine(input, output, ops);
@@ -540,7 +585,8 @@ namespace dxvk {
   }
 
 
-  D3D11QuadAnalysis::D3D11QuadAnalysis(std::string path) {
+  D3D11QuadAnalysis::D3D11QuadAnalysis(std::string path, bool verifiedOnly)
+  : m_verifiedOnly(verifiedOnly) {
     if (!path.empty())
       m_directories.emplace(str::topath(path.c_str()).c_str());
 
@@ -633,7 +679,7 @@ namespace dxvk {
 
   void D3D11QuadAnalysis::submitPlane(
           D3D11QuadPlaneDraw draw, const Pair& shaders, uint32_t slot, uint32_t byteOffset,
-          const std::array<float, 16>& model) {
+          const std::optional<std::array<float, 16>>& model) {
     enqueue({ nullptr, { }, PlaneJob { std::move(draw), shaders, model, slot, byteOffset } });
   }
 
@@ -780,21 +826,25 @@ namespace dxvk {
 
   void D3D11QuadAnalysis::analyzePlane(const PlaneJob& job) {
     ++m_planeChecks;
-    auto plane = probeQuadPlane(job.draw, job.model.data());
+    auto plane = probeQuadPlane(job.draw, job.model ? job.model->data() : nullptr);
     if (!plane)
       ++m_unavailablePlanes;
+    bool primitive = plane && plane->primitive != D3D11QuadPrimitive::None;
+    if (primitive)
+      ++m_primitiveMatches;
 
     if (!(m_planeChecks % 128))
       Logger::info(str::format("D3D11 plane analysis: checked ", m_planeChecks,
-        ", unavailable ", m_unavailablePlanes, ", suggestions ", m_reportedPlanes.size()));
+        ", unavailable or unmatched ", m_unavailablePlanes, ", primitive matches ", m_primitiveMatches,
+        ", suggestions ", m_reportedPlanes.size()));
 
-    if (!plane || plane->span < 100.0 || m_directoryError)
+    if (!plane || (!primitive && plane->span < 100.0) || m_directoryError)
       return;
 
     auto vs = job.shaders[0].toString();
     auto ps = job.shaders[1].toString();
     auto geometry = plane->geometry.toString();
-    auto key = vs + ps + geometry;
+    auto key = vs + ps + geometry + plane->reportSizeSuffix();
     if (m_reportedPlanes.count(key))
       return;
 
@@ -807,6 +857,13 @@ namespace dxvk {
     }
 
     m_reportedPlanes.insert(std::move(key));
+    if (primitive) {
+      Logger::info(str::format("D3D11 plane analysis: ", quadPrimitiveName(plane->primitive), ", VS ", vs, ", PS ", ps, ", geometry ", geometry,
+        plane->worldMeasured ? str::format(", span ", plane->span, " m, longest edge ", plane->longestEdge, " m")
+                             : ", world size unavailable"));
+      return;
+    }
+
     Logger::info(str::format("D3D11 plane analysis: suggestion, VS ", vs, ", PS ", ps,
       ", geometry ", geometry, ", b", job.slot, " byte ", job.byteOffset,
       ", span ", plane->span, " m, longest edge ", plane->longestEdge, " m, planar triangles ", plane->triangles,
@@ -816,7 +873,7 @@ namespace dxvk {
 
   void D3D11QuadAnalysis::reloadProfiles() {
     std::error_code error;
-    auto read = m_directories->read(error);
+    auto read = m_directories->read(error, m_verifiedOnly);
     if (!read && !m_directoryError)
       Logger::warn(str::format("D3D11 quad analysis: cannot read profile directories: ", error.message()));
     m_directoryError = !read;

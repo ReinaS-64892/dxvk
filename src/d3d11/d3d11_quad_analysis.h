@@ -42,7 +42,7 @@ namespace dxvk {
       bool reported = false;
     };
 
-    explicit D3D11QuadAnalysis(std::string path);
+    explicit D3D11QuadAnalysis(std::string path, bool verifiedOnly = false);
     ~D3D11QuadAnalysis();
 
     Code retainCode(const void* bytecode, size_t size);
@@ -52,7 +52,7 @@ namespace dxvk {
     std::shared_ptr<Candidate> beginSample(const Pair& shaders, const Code& vs, const Code& ps);
     void submit(std::shared_ptr<Candidate> candidate, Constants constants);
     void submitPlane(D3D11QuadPlaneDraw draw, const Pair& shaders, uint32_t slot, uint32_t byteOffset,
-                     const std::array<float, 16>& model);
+                     const std::optional<std::array<float, 16>>& model);
     std::shared_ptr<const D3D11QuadLiveProfiles> liveProfiles();
 
   private:
@@ -60,7 +60,7 @@ namespace dxvk {
     struct PlaneJob {
       D3D11QuadPlaneDraw draw;
       Pair shaders;
-      std::array<float, 16> model;
+      std::optional<std::array<float, 16>> model;
       uint32_t slot;
       uint32_t byteOffset;
     };
@@ -79,6 +79,7 @@ namespace dxvk {
     };
 
     std::optional<D3D11QuadProfileDirectory> m_directories;
+    bool m_verifiedOnly;
     std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;
     bool m_directoryError = false;
     std::shared_ptr<std::atomic<size_t>> m_budget = std::make_shared<std::atomic<size_t>>(0u);
@@ -88,6 +89,7 @@ namespace dxvk {
     size_t m_profileCount = 0;
     uint64_t m_planeChecks = 0;
     uint64_t m_unavailablePlanes = 0;
+    uint64_t m_primitiveMatches = 0;
     std::unordered_set<std::string> m_reportedPlanes;
     std::atomic<uint64_t> m_unretainedShaders = { 0u };
     uint64_t m_droppedSamples = 0;

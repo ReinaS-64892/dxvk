@@ -61,7 +61,8 @@ namespace dxvk {
       m_dxvkDevice->setSubmissionTimeout(-1ull);
 
     if (!Is11on12 && (m_d3d11Options.quadSubdivision || m_d3d11Options.quadSubdivisionCellSize
-                  || m_d3d11Options.quadSubdivisionDistance || m_d3d11Options.quadSubdivisionAnalyze)) {
+                  || m_d3d11Options.quadSubdivisionDistance || m_d3d11Options.quadSubdivisionAnalyze
+                  || !m_d3d11Options.quadSubdivisionAnalysisPath.empty())) {
       auto subdivision = std::make_unique<D3D11QuadSubdivision>(m_d3d11Options);
 
       if (subdivision->enabled())
@@ -869,9 +870,10 @@ namespace dxvk {
         shader->quadSignature = Sha1Hash::compute(signature.getData(0), signature.getSize());
 
       shader->quadDigest = Sha1Hash::compute(pShaderBytecode, BytecodeLength);
-      if (m_d3d11Options.quadSubdivisionDistance || m_d3d11Options.quadSubdivisionAnalyzePlanes) {
+      if (m_d3d11Options.quadSubdivisionDistance || m_d3d11Options.quadSubdivisionAnalyze) {
         try {
-          shader->quadTransform = findQuadTransform(pShaderBytecode, BytecodeLength);
+          shader->quadTransform = findQuadTransform(pShaderBytecode, BytecodeLength, nullptr,
+            m_d3d11Options.quadSubdivisionAnalyze ? &shader->quadPlaneModel : nullptr);
         } catch (const std::bad_alloc&) { }
       }
 
