@@ -16,10 +16,11 @@ namespace dxvk {
 
   struct D3D11QuadProfile {
     D3D11QuadPair shaders;
+    Sha1Hash geometry;
     uint32_t slot = 0;
     uint32_t byteOffset = 0;
-    bool columnStorage = false;
-    bool mappedBuffers = false;
+    uint32_t triangles = 0;
+    bool quad = false;
 
     bool operator==(const D3D11QuadProfile& other) const;
   };
@@ -37,14 +38,11 @@ namespace dxvk {
     std::vector<D3D11QuadProfile> verified;
     std::vector<D3D11QuadPair> hidden;
     std::vector<HiddenQuad> hiddenQuads;
-    std::vector<D3D11QuadPair> suggestions;
-    std::vector<D3D11QuadPair> untarget;
 
     bool operator==(const D3D11QuadLiveProfiles& other) const;
   };
 
   bool parseQuadPair(std::string_view text, D3D11QuadPair& pair);
-  std::optional<D3D11QuadProfile> parseQuadProfile(std::string_view text);
 
   class D3D11QuadProfileDirectory {
   public:
@@ -52,7 +50,6 @@ namespace dxvk {
 
     bool create(std::error_code& error) const;
     std::optional<D3D11QuadLiveProfiles> read(std::error_code& error, bool verifiedOnly = false) const;
-    bool suggest(const D3D11QuadProfile& profile, std::error_code& error) const;
     bool suggestPlane(const D3D11QuadPair& shaders, const D3D11QuadPlaneMeasurement& plane,
                       uint32_t slot, uint32_t byteOffset, std::error_code& error) const;
 

@@ -138,16 +138,16 @@ static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
   assert(live && live->verified.empty());
   assert(profiles.suggestPlane(shaders, plane, 2, 0, error) && !std::filesystem::exists(file));
 
-  D3D11QuadProfile profile = { shaders, 2, 0, true };
-  assert(profiles.suggest(profile, error));
-  auto directive = std::filesystem::directory_iterator(root / "suggestion")->path();
-  live = profiles.read(error);
-  assert(live && live->suggestions.size() == 1);
+  auto full = plane;
+  full.drawTriangles = full.triangles;
+  auto report = std::filesystem::directory_iterator(root / "verified-target")->path();
+  std::filesystem::remove(report);
+  assert(profiles.suggestPlane(shaders, full, 2, 0, error));
+  report = std::filesystem::directory_iterator(root / "suggestion")->path();
+  std::filesystem::rename(report, root / "verified-target" / report.filename());
   auto verifiedOnly = profiles.read(error, true);
-  assert(verifiedOnly && verifiedOnly->suggestions.empty() && verifiedOnly->verified.empty());
-  std::filesystem::rename(directive, root / "verified-target" / directive.filename());
-  verifiedOnly = profiles.read(error, true);
-  assert(verifiedOnly && verifiedOnly->verified.size() == 1);
+  assert(verifiedOnly && verifiedOnly->verified.size() == 1 && verifiedOnly->verified[0].triangles == full.triangles
+    && verifiedOnly->verified[0].geometry == full.geometry && !verifiedOnly->verified[0].quad);
 
   auto quadFile = root / "suggestion" / "existing-quad-report.conf";
   {

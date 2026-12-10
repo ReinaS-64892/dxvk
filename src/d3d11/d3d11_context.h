@@ -852,6 +852,8 @@ namespace dxvk {
 
     void ApplyViewportState();
 
+    bool TryQuadDraw(const VkDrawIndexedIndirectCommand& draw, bool indexed);
+
     void BatchDraw(
       const VkDrawIndirectCommand&            draw);
 

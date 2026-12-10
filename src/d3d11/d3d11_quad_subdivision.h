@@ -51,7 +51,7 @@ namespace dxvk {
     ~D3D11QuadSubdivision();
 
     bool enabled() const {
-      return m_analysis || m_distance || ((m_subdivisions || m_cellSize) && (m_diagnostics || !m_profiles.empty()));
+      return m_analysis || m_distance;
     }
 
     void updateBuffer(D3D11Buffer& buffer, size_t offset, size_t size,
@@ -62,7 +62,7 @@ namespace dxvk {
     }
 
     bool observesMappedBuffers() const {
-      return m_diagnostics || m_mappedProfiles || m_liveDirectories || analyzesPlanes();
+      return m_diagnostics || m_liveDirectories || analyzesPlanes();
     }
 
     void onMap(D3D11Buffer& buffer, D3D11_MAP type);
@@ -81,7 +81,7 @@ namespace dxvk {
     }
 
     DrawResult prepareDraw(D3D11Device& device, const D3D11ContextState& state,
-                           const VkDrawIndexedIndirectCommand& draw, bool statisticsActive);
+                           const VkDrawIndexedIndirectCommand& draw, bool statisticsActive, bool indexed = true);
 
   private:
 
@@ -157,7 +157,6 @@ namespace dxvk {
     bool m_analyze;
     bool m_analyzeFull;
     bool m_hideAll = false;
-    bool m_mappedProfiles = false;
     std::vector<std::array<Sha1Hash, 2>> m_hiddenPairs;
     std::optional<std::array<Sha1Hash, 2>> m_capturePair;
     std::string m_capturePath;
@@ -165,9 +164,10 @@ namespace dxvk {
     std::chrono::steady_clock::time_point m_nextCapture = { };
     uint32_t m_captureDevice = 0;
     uint64_t m_captureSamples = 0;
-    std::vector<Profile> m_profiles;
+    std::vector<D3D11QuadPair> m_reportedDistancePairs;
     std::unique_ptr<D3D11QuadAnalysis> m_analysis;
     std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;
+    std::vector<uint32_t> m_planarDrawCounts;
     uint64_t m_liveProfileRevision = 0;
     bool m_reportedHiddenQuad = false;
     std::unique_ptr<DistanceWorker> m_distance;
@@ -219,7 +219,7 @@ namespace dxvk {
                          BufferData indices, uint32_t indexOffset,
                          uint32_t indexSize, const VkDrawIndexedIndirectCommand& draw);
 
-    static double worldScale(const float (&matrix)[16], bool columnStorage);
+    static double worldScale(const float (&matrix)[16]);
 
     Mesh getMesh(D3D11Device& device, const Quad& quad, uint32_t subdivisions);
 

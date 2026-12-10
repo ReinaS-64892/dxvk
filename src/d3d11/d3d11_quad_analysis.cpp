@@ -807,25 +807,8 @@ namespace dxvk {
     Logger::info(str::format(description, ", b", result->slot, "[", result->firstRegister,
       "], scale ", scale, ", ", safe ? "profile candidate" : "subdivision compatibility unknown"));
 
-    if (safe) {
-      D3D11QuadProfile profile = { candidate.shaders, result->slot, result->firstRegister * 16u, true, true };
-      auto hasPair = [&] (const auto& pairs) {
-        return std::find(pairs.begin(), pairs.end(), candidate.shaders) != pairs.end();
-      };
-      bool managed = m_liveProfiles && (hasPair(m_liveProfiles->hidden) || hasPair(m_liveProfiles->suggestions)
-        || hasPair(m_liveProfiles->untarget)
-        || std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& old) {
-             return old.shaders == candidate.shaders;
-           }));
-      if (m_directories && !managed) {
-        std::error_code error;
-        if (!m_directories->suggest(profile, error)) {
-          Logger::warn(str::format("D3D11 quad analysis: could not write suggestion: ", error.message()));
-          return;
-        }
-      }
+    if (safe)
       ++m_profileCount;
-    }
 
     candidate.complete.store(true, std::memory_order_relaxed);
   }
@@ -898,8 +881,7 @@ namespace dxvk {
     }
     if (!m_directoryError)
       Logger::info(str::format("D3D11 quad analysis: profiles reloaded, verified ", next->verified.size(),
-        ", hidden ", next->hidden.size(), ", hidden Quad reports ", next->hiddenQuads.size(),
-        ", suggestions ", next->suggestions.size(), ", untarget ", next->untarget.size()));
+        ", hidden ", next->hidden.size(), ", hidden Quad reports ", next->hiddenQuads.size()));
   }
 
 }

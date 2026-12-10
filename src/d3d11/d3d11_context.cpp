@@ -3565,15 +3565,51 @@ namespace dxvk {
 
 
   template<typename ContextType>
+  bool D3D11CommonContext<ContextType>::TryQuadDraw(const VkDrawIndexedIndirectCommand& draw, bool indexed) {
+    auto* subdivision = m_parent->GetQuadSubdivision();
+    if (!subdivision)
+      return false;
+
+    bool statisticsActive = m_quadStatisticsQueries != 0u;
+    if (subdivision->analyzesPlanes() && subdivision->inspectPlane(m_state, draw, indexed, statisticsActive))
+      return true;
+
+    auto result = subdivision->prepareDraw(*m_parent, m_state, draw, statisticsActive, indexed);
+    if (result.hidden)
+      return true;
+
+    auto& mesh = result.mesh;
+    if (!mesh.indexCount)
+      return false;
+
+    const auto& vb = m_state.ia.vertexBuffers[mesh.slot];
+    const auto& ib = m_state.ia.indexBuffer;
+    EmitCs([
+      cMesh = std::move(mesh),
+      cVertex = vb.buffer->GetBufferSlice(vb.offset),
+      cIndex = ib.buffer ? ib.buffer->GetBufferSlice(ib.offset) : DxvkBufferSlice(),
+      cStride = vb.stride,
+      cIndexType = ib.format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32
+    ] (DxvkContext* ctx) mutable {
+      ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cMesh.vertices), cStride);
+      ctx->bindIndexBuffer(Forwarder::move(cMesh.indices), cMesh.indexType);
+      VkDrawIndexedIndirectCommand replacement = { cMesh.indexCount, 1u, 0u, 0, 0u };
+      ctx->drawIndexed(1u, &replacement);
+      ctx->bindIndexBuffer(Forwarder::move(cIndex), cIndexType);
+      ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cVertex), cStride);
+    });
+    return true;
+  }
+
+
+  template<typename ContextType>
   void D3D11CommonContext<ContextType>::BatchDraw(
     const VkDrawIndirectCommand&            draw) {
     if (unlikely(HasDirtyGraphicsBindings()))
       ApplyDirtyGraphicsBindings();
 
     if constexpr (!IsDeferred) {
-      if (auto* subdivision = m_parent->GetQuadSubdivision(); subdivision && subdivision->analyzesPlanes()
-       && subdivision->inspectPlane(m_state,
-          { draw.vertexCount, draw.instanceCount, draw.firstVertex, 0, draw.firstInstance }, false, m_quadStatisticsQueries != 0u))
+      if (TryQuadDraw({ draw.vertexCount, draw.instanceCount, draw.firstVertex, 0, draw.firstInstance }, false))
         return;
     }
 
@@ -3603,40 +3639,8 @@ namespace dxvk {
       ApplyDirtyGraphicsBindings();
 
     if constexpr (!IsDeferred) {
-      if (auto* subdivision = m_parent->GetQuadSubdivision()) {
-        if (subdivision->analyzesPlanes() && subdivision->inspectPlane(m_state, draw, true, m_quadStatisticsQueries != 0u))
-          return;
-        auto result = subdivision->prepareDraw(*m_parent, m_state, draw, m_quadStatisticsQueries != 0u);
-
-        if (result.hidden)
-          return;
-
-        auto& mesh = result.mesh;
-
-        if (mesh.indexCount) {
-          const auto& vb = m_state.ia.vertexBuffers[mesh.slot];
-          const auto& ib = m_state.ia.indexBuffer;
-
-          EmitCs([
-            cMesh = std::move(mesh),
-            cVertex = vb.buffer->GetBufferSlice(vb.offset),
-            cIndex = ib.buffer->GetBufferSlice(ib.offset),
-            cStride = vb.stride,
-            cIndexType = ib.format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32
-          ] (DxvkContext* ctx) mutable {
-            ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cMesh.vertices), cStride);
-            ctx->bindIndexBuffer(Forwarder::move(cMesh.indices), cMesh.indexType);
-
-            VkDrawIndexedIndirectCommand replacement = { cMesh.indexCount, 1u, 0u, 0, 0u };
-            ctx->drawIndexed(1u, &replacement);
-
-            ctx->bindIndexBuffer(Forwarder::move(cIndex), cIndexType);
-            ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cVertex), cStride);
-          });
-
-          return;
-        }
-      }
+      if (TryQuadDraw(draw, true))
+        return;
     }
 
     // Batch consecutive draws if there are no state changes

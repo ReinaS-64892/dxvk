@@ -870,7 +870,7 @@ namespace dxvk {
         shader->quadSignature = Sha1Hash::compute(signature.getData(0), signature.getSize());
 
       shader->quadDigest = Sha1Hash::compute(pShaderBytecode, BytecodeLength);
-      if (m_d3d11Options.quadSubdivisionDistance || m_d3d11Options.quadSubdivisionAnalyze) {
+      if (m_d3d11Options.quadSubdivisionAnalyze || !m_d3d11Options.quadSubdivisionAnalysisPath.empty()) {
         try {
           shader->quadTransform = findQuadTransform(pShaderBytecode, BytecodeLength, nullptr,
             m_d3d11Options.quadSubdivisionAnalyze ? &shader->quadPlaneModel : nullptr);

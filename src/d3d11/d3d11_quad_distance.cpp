@@ -160,7 +160,7 @@ namespace dxvk {
   bool subdivideQuadByDistance(
           const D3D11QuadDistanceGeometry& geometry, const D3D11QuadDistanceView& view,
           const std::function<bool(const D3D11QuadDistanceMesh&)>& upload) {
-    if (!geometry.stride || geometry.positions.empty() || geometry.positions.size() > 6 || geometry.positions.size() % 3
+    if (!geometry.stride || geometry.positions.empty() || geometry.positions.size() % 3
      || geometry.vertices.size() != geometry.stride * geometry.positions.size()
      || !std::all_of(geometry.positions.begin(), geometry.positions.end(), validPosition))
       return false;

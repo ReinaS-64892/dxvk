@@ -60,7 +60,6 @@ namespace dxvk {
 
     if (this->quadSubdivision || this->quadSubdivisionCellSize || this->quadSubdivisionDistance) {
       this->quadSubdivisionDiagnostics = config.getOption<bool>("d3d11.quadSubdivisionDiagnostics", false);
-      this->quadSubdivisionProfiles = config.getOption<std::string>("d3d11.quadSubdivisionProfiles", "");
 
       if (this->quadSubdivisionDiagnostics) {
         this->quadSubdivisionHide = config.getOption<std::string>("d3d11.quadSubdivisionHide", "");

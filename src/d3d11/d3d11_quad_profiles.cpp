@@ -81,59 +81,73 @@ namespace dxvk {
         return;
 
       std::string_view lines(contents.data(), size_t(stream.gcount()));
-      bool quadReport = false;
+      bool report = take(lines, '\n') == "# Plane analysis report";
+      if (!report && role != Role::Hidden)
+        return;
+      if (!report)
+        lines = std::string_view(contents.data(), size_t(stream.gcount()));
+
+      std::string_view shape;
+      uint32_t triangles = 0;
       std::optional<Sha1Hash> vs, ps, geometry;
+      std::optional<std::pair<uint32_t, uint32_t>> model;
       while (!lines.empty()) {
         auto line = take(lines, '\n');
-        if (role == Role::Hidden && !line.empty() && line.front() == '#') {
-          auto field = take(line, ':');
-          auto readHash = [&] (std::optional<Sha1Hash>& value) {
-            if (!parseDigest(trim(line), value.emplace()))
-              value.reset();
-          };
-          if (field == "# Shape")
-            quadReport = trim(line) == "Unity Quad";
-          else if (field == "# VS SHA-1")
-            readHash(vs);
-          else if (field == "# PS SHA-1")
-            readHash(ps);
-          else if (field == "# Geometry SHA-1")
-            readHash(geometry);
-          continue;
-        }
-        auto key = take(line, '=');
-        if (key != "d3d11.quadSubdivisionProfiles" && (role != Role::Hidden || key != "d3d11.quadSubdivisionHide"))
-          continue;
-        line = trim(line);
-        if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
-          line.remove_prefix(1);
-          line.remove_suffix(1);
-        }
-        while (!line.empty()) {
-          auto entry = take(line, ';');
-          if (key == "d3d11.quadSubdivisionHide") {
-            D3D11QuadPair pair;
-            if (parseQuadPair(entry, pair))
-              addUnique(profiles.hidden, pair);
-          } else if (auto profile = parseQuadProfile(entry)) {
-            if (role == Role::Verified) {
-              auto existing = std::find_if(profiles.verified.begin(), profiles.verified.end(), [&] (const auto& old) {
-                return old.shaders == profile->shaders;
-              });
-              if (existing == profiles.verified.end())
-                profiles.verified.push_back(*profile);
-            } else if (role == Role::Hidden) {
-              addUnique(profiles.hidden, profile->shaders);
-            } else if (role == Role::Untarget) {
-              addUnique(profiles.untarget, profile->shaders);
-            } else {
-              addUnique(profiles.suggestions, profile->shaders);
-            }
+        if (!report) {
+          if (take(line, '=') != "d3d11.quadSubdivisionHide")
+            continue;
+          line = trim(line);
+          if (line.size() >= 2 && line.front() == '"' && line.back() == '"')
+            line = line.substr(1, line.size() - 2);
+          while (!line.empty()) {
+            D3D11QuadPair shaders;
+            if (parseQuadPair(take(line, ';'), shaders))
+              addUnique(profiles.hidden, shaders);
           }
+          continue;
+        }
+
+        auto field = take(line, ':');
+        auto readHash = [&] (std::optional<Sha1Hash>& value) {
+          if (!parseDigest(trim(line), value.emplace()))
+            value.reset();
+        };
+        if (field == "# Shape")
+          shape = trim(line);
+        else if (field == "# VS SHA-1")
+          readHash(vs);
+        else if (field == "# PS SHA-1")
+          readHash(ps);
+        else if (field == "# Geometry SHA-1")
+          readHash(geometry);
+        else if (field == "# Planar triangles") {
+          uint32_t planar, total;
+          auto first = take(line, '/');
+          if (parseUint(first, planar) && parseUint(trim(line), total) && planar == total
+           && total <= D3D11QuadPlaneDraw::MaxElements / 3)
+            triangles = total;
+        } else if (field == "# Model transform") {
+          auto binding = take(line, ',');
+          auto offset = trim(line);
+          constexpr std::string_view OffsetPrefix = "byte offset ";
+          uint32_t slot, byteOffset;
+          model.reset();
+          if (!binding.empty() && binding.front() == 'b' && parseUint(binding.substr(1), slot)
+           && slot < MaxConstantBuffers && offset.substr(0, OffsetPrefix.size()) == OffsetPrefix
+           && parseUint(offset.substr(OffsetPrefix.size()), byteOffset) && !(byteOffset % 16)
+           && byteOffset <= MaxConstantBufferBytes - 64)
+            model.emplace(slot, byteOffset);
         }
       }
-      if (quadReport && vs && ps && geometry)
+
+      if (!vs || !ps || !geometry)
+        return;
+      bool quad = shape == "Unity Quad";
+      if (role == Role::Hidden && quad)
         addUnique(profiles.hiddenQuads, { { *vs, *ps }, *geometry });
+      else if (role == Role::Verified && model && triangles
+            && (quad || shape == "Unity Plane" || shape == "generic plane"))
+        addUnique(profiles.verified, { { *vs, *ps }, *geometry, model->first, model->second, triangles, quad });
     }
 
     bool isProfileDirectory(const std::filesystem::path& path) {
@@ -142,20 +156,10 @@ namespace dxvk {
     }
 
     bool readFolder(const std::filesystem::path& root, Folder folder, D3D11QuadLiveProfiles& result, std::error_code& error) {
-      static const std::array reportPrefixes = {
-        std::filesystem::path("plane-").native(),
-        std::filesystem::path("unity-quad-").native(),
-        std::filesystem::path("unity-plane-").native(),
-      };
-      bool reviewOnly = folder.role == Role::Suggestion || folder.role == Role::Untarget;
       std::vector<std::filesystem::path> files;
       auto entry = std::filesystem::directory_iterator(root / folder.name, error);
       while (!error && entry != std::filesystem::directory_iterator()) {
-        auto name = entry->path().filename();
-        bool report = reviewOnly && std::any_of(reportPrefixes.begin(), reportPrefixes.end(), [&] (const auto& prefix) {
-          return name.native().compare(0, prefix.size(), prefix) == 0;
-        });
-        if (!report && name.extension() == ".conf") {
+        if (entry->path().extension() == ".conf") {
           std::error_code statusError;
           if (std::filesystem::is_regular_file(entry->symlink_status(statusError)))
             files.push_back(entry->path());
@@ -174,38 +178,18 @@ namespace dxvk {
   }
 
   bool D3D11QuadProfile::operator==(const D3D11QuadProfile& other) const {
-    return shaders == other.shaders && slot == other.slot && byteOffset == other.byteOffset
-        && columnStorage == other.columnStorage && mappedBuffers == other.mappedBuffers;
+    return shaders == other.shaders && geometry == other.geometry
+        && slot == other.slot && byteOffset == other.byteOffset
+        && triangles == other.triangles && quad == other.quad;
   }
 
   bool D3D11QuadLiveProfiles::operator==(const D3D11QuadLiveProfiles& other) const {
-    return verified == other.verified && hidden == other.hidden && hiddenQuads == other.hiddenQuads
-        && suggestions == other.suggestions && untarget == other.untarget;
+    return verified == other.verified && hidden == other.hidden && hiddenQuads == other.hiddenQuads;
   }
 
   bool parseQuadPair(std::string_view text, D3D11QuadPair& pair) {
     auto vs = take(text, ',');
     return parseDigest(vs, pair[0]) && parseDigest(trim(text), pair[1]);
-  }
-
-  std::optional<D3D11QuadProfile> parseQuadProfile(std::string_view text) {
-    D3D11QuadProfile profile;
-    auto vs = take(text, ',');
-    auto ps = take(text, ',');
-    auto slot = take(text, ',');
-    auto offset = take(text, ',');
-    auto storage = take(text, ',');
-    auto flags = trim(text);
-    if (!parseDigest(vs, profile.shaders[0]) || !parseDigest(ps, profile.shaders[1])
-     || !parseUint(slot, profile.slot) || profile.slot >= MaxConstantBuffers
-     || !parseUint(offset, profile.byteOffset) || profile.byteOffset % 16
-     || profile.byteOffset > MaxConstantBufferBytes - 64
-     || (storage != "columns" && storage != "rows") || (!flags.empty() && flags != "mapped"))
-      return { };
-
-    profile.columnStorage = storage == "columns";
-    profile.mappedBuffers = flags == "mapped";
-    return profile;
   }
 
   D3D11QuadProfileDirectory::D3D11QuadProfileDirectory(std::filesystem::path root)
@@ -242,7 +226,7 @@ namespace dxvk {
 
     D3D11QuadLiveProfiles result;
     for (auto folder : Folders) {
-      if (verifiedOnly && folder.role != Role::Verified)
+      if (folder.role != Role::Verified && (verifiedOnly || folder.role != Role::Hidden))
         continue;
       if (!readFolder(m_root, folder, result, error))
         return { };
@@ -252,24 +236,13 @@ namespace dxvk {
       if (!readFolder(m_root, LegacyVerifiedFolder, legacy, error))
         return { };
       for (const auto& profile : legacy.verified) {
-        const auto& pair = profile.shaders;
-        auto contains = [&] (const auto& pairs) { return std::find(pairs.begin(), pairs.end(), pair) != pairs.end(); };
-        if (!contains(result.hidden) && !contains(result.suggestions) && !contains(result.untarget)
-         && std::none_of(result.verified.begin(), result.verified.end(), [&] (const auto& current) { return current.shaders == pair; }))
+        if (std::none_of(result.verified.begin(), result.verified.end(), [&] (const auto& current) {
+              return current.shaders == profile.shaders && current.geometry == profile.geometry;
+            }))
           result.verified.push_back(profile);
       }
     }
     return result;
-  }
-
-  bool D3D11QuadProfileDirectory::suggest(const D3D11QuadProfile& profile, std::error_code& error) const {
-    const auto vs = profile.shaders[0].toString();
-    const auto ps = profile.shaders[1].toString();
-    std::ostringstream contents;
-    contents << "d3d11.quadSubdivisionProfiles = \"" << vs << ',' << ps << ',' << profile.slot << ','
-             << profile.byteOffset << ',' << (profile.columnStorage ? "columns" : "rows")
-             << (profile.mappedBuffers ? ",mapped" : "") << "\"\n";
-    return writeSuggestion(vs + "-" + ps + ".conf", contents.str(), error);
   }
 
   bool D3D11QuadProfileDirectory::suggestPlane(

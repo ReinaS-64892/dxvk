@@ -59,7 +59,7 @@ d3d11.quadSubdivision = 32
 d3d11.quadSubdivisionDiagnostics = True
 ```
 
-置換には、確認済みの組を `d3d11.quadSubdivisionProfiles` に登録する。各組は `VS_SHA1,PS_SHA1,CB_SLOT,MATRIX_BYTE_OFFSET,rows` の形式。番号とオフセットは10進数で、行列のオフセットは結合範囲内の16バイト境界。通常の列ベクトル規約で表した行列がメモリ上で行ごとに並ぶなら `rows`、列ごとなら `columns`。複数の組はセミコロンで連結する。VRChat 用の組は実 draw のキャプチャとシェーダー検証を行ってから登録する。フラット補間や noperspective 補間で値が変化する varying も承認対象から外す。
+置換には `DXVK_QUAD_ANALYSIS_PATH` の `verified-target` に対象の Plane analysis report を置く。実行時に VS・PS と形状のハッシュを照合し、モデル行列の位置を頂点シェーダーで確認する。
 
 ジオメトリは初期データ付きの immutable VB/IB、単一の float32 ストリーム、POSITION0 と UV0 が必須。NORMAL0・TANGENT0 は使用する場合に一定であることを確認する。CB は初期データと CPU 側の UpdateSubresource 系を追跡し、重なる部分更新や隣接する部分更新を一つの既知範囲として保持する。離れた更新範囲は直近の範囲を採用する。Map 書き込みや GPU copy の後はその範囲を失効させ、deferred command list の再生時は可変 CB の世代を進める。CPU スナップショットはデバイスあたり32 MiB、分割メッシュは最大64件かつ64 MiB。
 
@@ -129,9 +129,7 @@ GE-Proton-QS には、ツクヨミを表示した回の後半で初出だった4
 
 取得した VS の命令列は `b2[0..3]` の4列でローカル位置をワールド位置に変換し、続けて `b3[17..20]` でクリップ座標に変換する。`b2[0..3]` は16サンプルですべて同じで、面内2軸は約1,500倍。`b3` の当該範囲は10通りに変化した。VS の法線・接線の正規化は、元 Quad で一定の属性にだけ適用される。PS で使う可変入力の補間は linear で、確認した命令列に UAV や PrimitiveID の使用はない。
 
-この組には既存の VS/PS SHA-1 と `2,0,columns,mapped` を登録する。末尾の `mapped` を指定した組では、内容が確認できた小さな DEFAULT VB/IB と、CPU がマップしてアンマップした動的 CB の現在の割当てを使える。動的 CB から読むのはシェーダーが参照することを確認した結合範囲内の64バイトだけ。GPU copy、未対応の Map、外部公開、deferred command list の再生などで既知の状態を失った候補は元の draw を発行する。動的 VB/IB は引き続き診断に使う。
-
-同梱の `qs-tsukuyomi-32.conf` と `qs-tsukuyomi-128.conf` は、この組に対して分割を行う。既存の `qs-diagnostics.conf` は比較基準として使える。`--probe-runtime-mapping` の合成テストでは、`mapped` の有無で動的 CB と DEFAULT ジオメトリの2 draw の置換が切り替わる。
+この組の承認には、配布物の `qs-tsukuyomi-water.conf` または同じ VS・PS の解析レポートを `verified-target` に置く。`qs-distance.conf`、`qs-tsukuyomi-10m.conf`、`qs-tsukuyomi-1m.conf` は分割粒度を選ぶ起動設定。
 
 ## ワールド空間で約10 mの格子
 
@@ -174,7 +172,7 @@ D3D11 フロントエンドは、従来の厳しい形状・入力・状態の�
 
 ## プロファイルを実行中に切り替える
 
-`DXVK_QUAD_ANALYSIS_PATH` を指定すると、QS は指定先と下記の4ディレクトリを作成し、約250 ms間隔で状態を確認する。分割対象を描画に反映するには `distance` や `10m` などの分割モードを選ぶ。解析が `off` の場合、パスを指定したときは `verified-target` のプロファイルで分割対象を照合する。パスを省略した場合は、設定ファイルに明記したプロファイルを使用する。
+`DXVK_QUAD_ANALYSIS_PATH` を指定すると、QS は指定先と下記の4ディレクトリを作成し、約250 ms間隔で状態を確認する。分割対象を描画に反映するには `distance` や `10m` などの分割モードを選ぶ。解析が `off` の場合、パスを指定したときは `verified-target` のプロファイルで分割対象を照合する。
 
 | ディレクトリ | `.conf` ファイルを置いたときの動作 |
 | --- | --- |
@@ -183,7 +181,7 @@ D3D11 フロントエンドは、従来の厳しい形状・入力・状態の�
 | `suggestion` | 解析で得た候補を保存する。ここに戻すと、同じ組の分割と非表示が解除される |
 | `verified-untarget` | 確認済みの対象外を保管する。描画への作用は `suggestion` と同じ |
 
-解析は候補ごとに `d3d11.quadSubdivisionProfiles` を含むファイルを作る。同じ `.conf` をそのまま各ディレクトリの間で移動できる。複数の場所に同じ組がある場合は、`debug-hide`、`verified-target`、候補または対象外の順に優先する。既存の起動時設定はその組を管理するファイルがないときに使う。ファイルにはシェーダーハッシュと行列の参照位置だけを記録する。
+解析が出力した Plane analysis report はそのまま移動できる。承認は VS・PS、形状、モデル行列の位置が一致する描画に適用する。同じレポートを `suggestion` や `verified-untarget` に戻すと解除される。
 
 以前の `verifid-target` は `verified-target` に移行する。両方が存在する場合は、新しいディレクトリに同じ組のファイルがないものに限り、旧ディレクトリに残ったプロファイルを読み込む。
 
@@ -199,7 +197,7 @@ D3D11 フロントエンドは、従来の厳しい形状・入力・状態の�
 
 完全解析は、直接描画する三角形リストとストリップから `POSITION0` の連結平面を検出する。ワールド空間での幅が100 m以上の平面を報告する。モデル変換は、頂点シェーダーの投影まで追跡できるものと、定数バッファ内の隣接する逆行列との積で検証できるものに対応する。
 
-`DXVK_QUAD_ANALYSIS_PATH` を指定すると、標準形状は `suggestion/unity-quad-*.conf` または `suggestion/unity-plane-*.conf`、汎用平面は `suggestion/plane-*.conf` にハッシュと計測値を保存する。標準 Quad のレポートを `debug-hide` に移すと、解析モードの実行中にシェーダーと形状が一致する描画を非表示にする。分割の承認には `d3d11.quadSubdivisionProfiles` を含むプロファイルを使う。
+`DXVK_QUAD_ANALYSIS_PATH` を指定すると、標準形状は `suggestion/unity-quad-*.conf` または `suggestion/unity-plane-*.conf`、汎用平面は `suggestion/plane-*.conf` にハッシュと計測値を保存する。標準 Quad のレポートを `debug-hide` に移すと、解析モードの実行中にシェーダーと形状が一致する描画を非表示にする。`verified-target` に置くと分割を承認する。標準 Quad に加え、三角形リスト全体が一枚の連結平面で、対応する頂点レイアウトと行列を読み取れる場合は `distance` で分割できる。変換が不明、別の形状が混在、または未対応の描画形式の場合は元の描画が続く。距離分割したメッシュを初めて使ったときは `D3D11 quad distance: using` がログに出る。
 
 標準形状のサンプリングは Quad と Plane それぞれ最大75 msに1回。ワーカーにはサンプルで参照された最大600頂点の座標だけを渡す。形状判定とファイル出力はワーカーで行う。
 

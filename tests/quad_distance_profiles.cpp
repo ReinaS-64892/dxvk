@@ -6,6 +6,7 @@
 #include <map>
 
 #include "../src/d3d11/d3d11_quad_distance.h"
+#include "../src/d3d11/d3d11_quad_plane_probe.h"
 #include "../src/d3d11/d3d11_quad_profiles.h"
 
 using namespace dxvk;
@@ -83,24 +84,27 @@ static void testProfileMoves() {
   D3D11QuadProfileDirectory directory(root);
   std::error_code error;
   auto empty = directory.read(error);
-  assert(empty && !error && empty->verified.empty() && empty->hidden.empty()
-    && empty->suggestions.empty() && empty->untarget.empty());
+  assert(empty && !error && empty->verified.empty() && empty->hidden.empty());
 
-  auto profile = parseQuadProfile("0123456789012345678901234567890123456789,9876543210987654321098765432109876543210,2,0,columns,mapped");
-  assert(profile && directory.suggest(*profile, error));
-  auto suggestion = directory.read(error);
-  assert(suggestion && suggestion->suggestions == std::vector<D3D11QuadPair>{ profile->shaders });
-  assert(suggestion->verified.empty() && suggestion->hidden.empty());
+  D3D11QuadPlaneMeasurement plane;
+  plane.primitive = D3D11QuadPrimitive::Quad;
+  plane.worldMeasured = true;
+  plane.triangles = plane.drawTriangles = 2;
+  plane.geometry = Sha1Hash::compute(3u);
+  D3D11QuadProfile profile = { { Sha1Hash::compute(1u), Sha1Hash::compute(2u) }, plane.geometry, 2, 0, 2, true };
+  auto write = [&] { return directory.suggestPlane(profile.shaders, plane, profile.slot, profile.byteOffset, error); };
+  assert(write());
+  assert(directory.read(error) == empty);
 
   auto file = std::filesystem::directory_iterator(root / "suggestion")->path();
   auto approved = root / "verified-target" / file.filename();
   auto excluded = root / "verified-untarget" / file.filename();
   auto hidden = root / "debug-hide" / file.filename();
   std::filesystem::rename(file, approved);
-  assert(directory.suggest(*profile, error) && !std::filesystem::exists(file));
+  assert(write() && !std::filesystem::exists(file));
   auto verified = directory.read(error);
-  assert(verified && verified->verified == std::vector<D3D11QuadProfile>{ *profile });
-  assert(verified->hidden.empty() && verified->suggestions.empty());
+  assert(verified && verified->verified == std::vector<D3D11QuadProfile>{ profile });
+  assert(verified->hidden.empty() && verified->hiddenQuads.empty());
 
   auto legacy = root / "verifid-target";
   std::filesystem::rename(approved.parent_path(), legacy);
@@ -109,23 +113,19 @@ static void testProfileMoves() {
 
   std::filesystem::create_directory(legacy);
   std::filesystem::rename(approved, legacy / file.filename());
-  assert(directory.read(error) == verified && directory.suggest(*profile, error) && !std::filesystem::exists(file));
+  assert(directory.read(error) == verified && write() && !std::filesystem::exists(file));
   std::filesystem::rename(legacy / file.filename(), hidden);
   auto debug = directory.read(error);
-  assert(debug && debug->hidden == std::vector<D3D11QuadPair>{ profile->shaders });
-  assert(debug->verified.empty() && debug->suggestions.empty());
+  assert(debug && debug->hiddenQuads.size() == 1 && debug->hiddenQuads[0].shaders == profile.shaders
+    && debug->hiddenQuads[0].geometry == profile.geometry && debug->verified.empty());
 
   std::filesystem::rename(hidden, excluded);
   auto untarget = directory.read(error);
-  assert(untarget && untarget->verified.empty() && untarget->hidden.empty() && untarget->suggestions.empty());
-  assert(untarget->untarget == std::vector<D3D11QuadPair>{ profile->shaders });
-  assert(directory.suggest(*profile, error) && !std::filesystem::exists(file));
-
-  std::filesystem::copy_file(excluded, legacy / file.filename());
-  assert(directory.read(error) == untarget);
+  assert(untarget == empty);
+  assert(write() && !std::filesystem::exists(file));
 
   std::filesystem::rename(excluded, file);
-  assert(directory.read(error) == suggestion);
+  assert(directory.read(error) == empty);
   std::filesystem::remove_all(root);
 }
 

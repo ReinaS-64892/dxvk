@@ -172,6 +172,7 @@ namespace dxvk {
     }
 
     void InvalidateQuadData() {
+      m_quadRevision.fetch_add(1, std::memory_order_relaxed);
       m_quadKnownEnd = 0;
       m_quadPendingMapEpoch.store(0, std::memory_order_relaxed);
       m_quadMappedEpoch = 0;
@@ -240,6 +241,7 @@ namespace dxvk {
 
     std::shared_ptr<uint8_t[]>     m_quadData;
     uint64_t                      m_quadDataEpoch = 0;
+    std::atomic<uint64_t>         m_quadRevision = { 0u };
     std::atomic<uint64_t>         m_quadPendingMapEpoch = { 0u };
     uint64_t                      m_quadMappedEpoch = 0;
     uint32_t                      m_quadKnownBegin = 0;
