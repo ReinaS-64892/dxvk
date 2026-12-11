@@ -13,8 +13,106 @@
 #include "../util/util_env.h"
 #include "../util/util_string.h"
 
+#ifdef _WIN32
+#include "../util/util_win32_compat.h"
+#endif
+
 namespace dxvk
 {
+
+  struct DxvkGazeVrs::Control
+  {
+    static std::shared_ptr<Control> acquire() {
+      static dxvk::mutex mutex;
+      static std::weak_ptr<Control> existing;
+      std::lock_guard lock(mutex);
+      auto result = existing.lock();
+      if (!result) {
+        result = std::make_shared<Control>();
+        existing = result;
+      }
+      return result;
+    }
+
+    Control() : m_thread([this] { poll(); }) { }
+
+    ~Control() {
+      {
+        std::lock_guard lock(m_mutex);
+        m_stop = true;
+      }
+      m_wake.notify_one();
+      m_thread.join();
+    }
+
+    bool update(gaze_control::Settings& current) {
+      std::unique_lock lock(m_mutex, std::try_to_lock);
+      if (!lock.owns_lock() || current == m_latest)
+        return false;
+      current = m_latest;
+      return true;
+    }
+
+  private:
+    dxvk::mutex m_mutex;
+    dxvk::condition_variable m_wake;
+    bool m_stop = false;
+    gaze_control::Settings m_latest;
+    dxvk::thread m_thread;
+
+    void poll() {
+#ifdef _WIN32
+      env::setThreadName("dxvk-gaze-control");
+      std::string path = env::getEnvVar("DXVK_GAZE_CONTROL_FILE");
+      if (path.empty()) path = "Z:\\dev\\shm\\vrchat_dfr_settings";
+      if (path == "off") return;
+
+      for (;;) {
+        gaze_control::Settings next;
+        const bool available = read(path, next);
+        std::unique_lock lock(m_mutex);
+        if (available && !(next == m_latest)) {
+          m_latest = next;
+          lock.unlock();
+          Logger::info(str::format("GazeVRS: IPC updated, override mask=", next.mask));
+          lock.lock();
+        }
+        if (m_wake.wait_for(lock, std::chrono::milliseconds(100), [this] { return m_stop; }) || m_stop)
+          break;
+      }
+#endif
+    }
+
+#ifdef _WIN32
+    static bool read(const std::string& path, gaze_control::Settings& settings) {
+      HANDLE file = CreateFileA(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file == INVALID_HANDLE_VALUE) {
+        auto error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+      }
+
+      LARGE_INTEGER size = {};
+      HANDLE mapping = nullptr;
+      if (GetFileSizeEx(file, &size) && size.QuadPart == sizeof(gaze_control::Packet))
+        mapping = CreateFileMappingA(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+
+      bool valid = false;
+      if (mapping) {
+        auto view = static_cast<const gaze_control::Packet*>(
+          MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, sizeof(gaze_control::Packet)));
+        if (view) {
+          valid = gaze_control::snapshot(view, settings);
+          UnmapViewOfFile(view);
+        }
+        CloseHandle(mapping);
+      }
+      CloseHandle(file);
+      return valid;
+    }
+#endif
+  };
 
   // Keep worker implementation and source ownership out of the rendering
   // header. Destruction joins the worker before closing its source mapping.
@@ -59,16 +157,15 @@ namespace dxvk
     return (w << 2) | h;
   }
 
-  bool dxvkGazeVrsEnabled(const DxvkDevice *device)
+  bool dxvkGazeVrsSupported(const DxvkDevice *device)
   {
-    static const bool requested = env::getEnvVar("DXVK_GAZE_VRS") == "1";
-
-    return requested && device->features().khrFragmentShadingRate.attachmentFragmentShadingRate;
+    return device->features().khrFragmentShadingRate.attachmentFragmentShadingRate;
   }
 
   DxvkGazeVrs::DxvkGazeVrs(DxvkDevice *device)
-      : m_device(device)
+      : m_device(device), m_control(Control::acquire())
   {
+    m_enabled = env::getEnvVar("DXVK_GAZE_VRS") == "1";
     m_r1 = getEnvFloat("DXVK_GAZE_R1", m_r1);
     m_r2 = getEnvFloat("DXVK_GAZE_R2", m_r2);
     m_fullArea = getEnvFloat("DXVK_GAZE_FULL_AREA", m_fullArea);
@@ -104,16 +201,7 @@ namespace dxvk
     if (!forced.empty())
       std::sscanf(forced.c_str(), "%ux%u", &m_forceW, &m_forceH);
 
-    m_ok = createResources();
-    if (m_ok)
-      m_mapWorker = std::make_unique<Worker>();
 
-    Logger::info(str::format("GazeVRS: init ", m_ok ? "ok" : "FAILED",
-                             ", double-buffered, texel ", m_texel.width, "x", m_texel.height,
-                             ", max tiles ", m_maxTiles.width, "x", m_maxTiles.height,
-                             ", r1=", m_r1, " r2=", m_r2, ", full_area=", m_fullArea,
-                             ", mid_area=", m_midArea, ", coarse=", coarse,
-                             ", async map worker"));
   }
 
   DxvkGazeVrs::~DxvkGazeVrs()
@@ -231,6 +319,35 @@ namespace dxvk
       VkSampleCountFlagBits samples,
       VkRenderingFragmentShadingRateAttachmentInfoKHR &info)
   {
+    using namespace gaze_control;
+    if (m_control->update(m_settings)) {
+      ++m_settingsRevision;
+      m_cpuMap.reset();
+    }
+
+    if (!m_settings.number(Enabled, m_enabled)) {
+      if (m_mapWorker) m_mapWorker->maps.pause();
+      return false;
+    }
+
+    if (!m_initialized) {
+      m_initialized = true;
+      m_ok = createResources();
+      if (m_ok) m_mapWorker = std::make_unique<Worker>();
+      Logger::info(str::format("GazeVRS: init ", m_ok ? "ok" : "FAILED",
+        ", double-buffered, texel ", m_texel.width, "x", m_texel.height));
+    }
+
+    const uint32_t forceW = m_settings.number(Width, m_forceW);
+    const uint32_t forceH = m_settings.number(Height, m_forceH);
+    const uint32_t minSize = m_settings.number(MinSize, m_minSize);
+    const uint32_t onlySamples = m_settings.number(Samples, m_onlySamples);
+    const uint32_t onlyFormat = m_settings.number(Format, m_onlyFormat);
+    const bool debug = m_settings.number(Debug, m_debug) != 0u;
+    const bool dot = m_settings.number(Dot, m_dot) != 0u;
+    const bool grid = m_settings.has(Fake) ? m_settings.number(Fake, 0u) == 5u : m_grid;
+    const int32_t dotRadius = int32_t(m_settings.number(DotRadius, uint32_t(m_dotRadius)));
+
     // Supported eye image layouts:
     //  - array: 2 layers, one eye per layer
     //  - sbs:   1 layer, both eyes side by side (left half / right half)
@@ -239,18 +356,18 @@ namespace dxvk
 
     if (m_ok)
     {
-      if (m_forceW)
+      if (forceW)
       {
-        candidate = extent.width == m_forceW && extent.height == m_forceH && layers <= MaxLayers;
+        candidate = extent.width == forceW && extent.height == forceH && layers <= MaxLayers;
         sbs = candidate && layers == 1u && extent.width * 10u >= extent.height * 18u;
       }
       else if (layers == MaxLayers)
       {
-        candidate = extent.width >= m_minSize && extent.height >= m_minSize;
+        candidate = extent.width >= minSize && extent.height >= minSize;
       }
       else if (layers == 1u)
       {
-        sbs = extent.width * 10u >= extent.height * 18u && extent.height >= m_minSize;
+        sbs = extent.width * 10u >= extent.height * 18u && extent.height >= minSize;
         candidate = sbs;
       }
     }
@@ -260,15 +377,15 @@ namespace dxvk
       candidate = false;
 
     // Optional pass filters, to pick the scene pass out of several same-sized passes
-    if (candidate && m_onlySamples && uint32_t(samples) != m_onlySamples)
+    if (candidate && onlySamples && uint32_t(samples) != onlySamples)
       candidate = false;
 
-    if (candidate && m_onlyFormat && uint32_t(colorFormat) != m_onlyFormat)
+    if (candidate && onlyFormat && uint32_t(colorFormat) != onlyFormat)
       candidate = false;
 
     auto now = std::chrono::steady_clock::now();
 
-    if (m_debug)
+    if (debug)
     {
       m_shapes[{extent.width, extent.height, layers, uint32_t(colorFormat), uint32_t(samples)}]++;
 
@@ -294,70 +411,40 @@ namespace dxvk
     if (!candidate)
       return false;
 
-    uint32_t coarse = m_coarse;
-
-    if (m_autoCoarse && m_autoCoarseSamples != samples)
-    {
-      m_autoCoarseSamples = samples;
-      m_autoCoarseRate = 0u;
-
-      auto vki = m_device->vki();
-      VkPhysicalDevice physicalDevice = m_device->adapter()->handle();
-
+    const uint32_t requestedRate = m_settings.number(Coarse, m_autoCoarse ? AutoCoarse : m_coarse);
+    if (m_rateSamples != samples || m_requestedRate != requestedRate) {
+      m_rateSamples = samples;
+      m_requestedRate = requestedRate;
+      m_coarseRate = m_midRate = 0u;
+      const auto vki = m_device->vki();
+      const auto device = m_device->adapter()->handle();
       uint32_t count = 0u;
-      VkResult result = vki->vkGetPhysicalDeviceFragmentShadingRatesKHR(
-          physicalDevice,
-          &count, nullptr);
-
-      if (result == VK_SUCCESS && count > 0u)
-      {
-        std::vector<VkPhysicalDeviceFragmentShadingRateKHR> rates(count);
-
-        for (auto &rate : rates)
-          rate.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR;
-
-        result = vki->vkGetPhysicalDeviceFragmentShadingRatesKHR(
-            physicalDevice, &count, rates.data());
-
-        Logger::info(str::format(
-            "GazeVRS: shading rate query result=", int32_t(result),
-            " count=", count));
-
-        if (result == VK_SUCCESS || result == VK_INCOMPLETE)
-        {
-          VkSampleCountFlags sampleMask = VkSampleCountFlags(samples);
-
-          for (const auto &rate : rates)
-          {
-            if (!(rate.sampleCounts & sampleMask))
+      if (vki->vkGetPhysicalDeviceFragmentShadingRatesKHR(device, &count, nullptr) == VK_SUCCESS && count) {
+        std::vector<VkPhysicalDeviceFragmentShadingRateKHR> rates(count,
+          { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADING_RATE_KHR });
+        const auto result = vki->vkGetPhysicalDeviceFragmentShadingRatesKHR(device, &count, rates.data());
+        if (result == VK_SUCCESS || result == VK_INCOMPLETE) {
+          auto areaLog = [](uint32_t code) { return (code >> 2) + (code & 3u); };
+          for (uint32_t i = 0; i < count; i++) {
+            if (!(rates[i].sampleCounts & samples)) continue;
+            const uint32_t rate = getFragmentRateCode(rates[i].fragmentSize);
+            if (requestedRate != AutoCoarse
+                && ((rate >> 2) > (requestedRate >> 2) || (rate & 3u) > (requestedRate & 3u)))
               continue;
-
-            m_autoCoarseRate = getFragmentRateCode(rate.fragmentSize);
-
-            Logger::info(str::format(
-                "GazeVRS: auto coarse=", rate.fragmentSize.width, "x", rate.fragmentSize.height,
-                " (code ", m_autoCoarseRate, "), samples=", uint32_t(samples)));
-
-            break;
+            if (areaLog(rate) > areaLog(m_coarseRate)) m_coarseRate = rate;
+          }
+          for (uint32_t i = 0; i < count; i++) {
+            if (!(rates[i].sampleCounts & samples)) continue;
+            const uint32_t rate = getFragmentRateCode(rates[i].fragmentSize);
+            if ((rate >> 2) <= std::min(1u, m_coarseRate >> 2)
+                && (rate & 3u) <= std::min(1u, m_coarseRate & 3u)
+                && areaLog(rate) > areaLog(m_midRate)) m_midRate = rate;
           }
         }
       }
-
-      if (result != VK_SUCCESS && result != VK_INCOMPLETE)
-      {
-        Logger::warn(str::format(
-            "GazeVRS: failed to query fragment shading rates, result=",
-            int32_t(result)));
-      }
-      else if (count == 0u)
-      {
-        Logger::warn(
-            "GazeVRS: no fragment shading rates reported");
-      }
     }
-
-    if (m_autoCoarse)
-      coarse = m_autoCoarseRate;
+    const uint32_t coarse = m_coarseRate;
+    if (!coarse) return false;
 
     const uint32_t tilesX = (extent.width + m_texel.width - 1u) / m_texel.width;
     const uint32_t tilesY = (extent.height + m_texel.height - 1u) / m_texel.height;
@@ -395,10 +482,13 @@ namespace dxvk
     request.shape = shape;
     request.texel = {m_texel.width, m_texel.height};
     request.coarse = coarse;
-    request.r1 = m_r1;
-    request.r2 = m_r2;
-    request.fullArea = m_fullArea;
-    request.midArea = m_midArea;
+    request.mid = m_midRate;
+    request.settingsRevision = m_settingsRevision;
+    request.settings = m_settings;
+    request.r1 = m_settings.real(R1, m_r1);
+    request.r2 = m_settings.real(R2, m_r2);
+    request.fullArea = m_settings.real(FullArea, m_fullArea);
+    request.midArea = m_settings.real(MidArea, m_midArea);
 
     if (m_mapWorker->maps.failed())
     {
@@ -414,10 +504,12 @@ namespace dxvk
     // A completed map can lag behind gaze, but must match this render target.
     // Do not upload a map already displayed or already pending on the GPU.
     auto matches = [&](const Rc<Slot> &slot) {
-      return slot->shape == m_cpuMap->request.shape && slot->flags == m_cpuMap->request.flags
+      return slot->settingsRevision == m_settingsRevision
+          && slot->shape == m_cpuMap->request.shape && slot->flags == m_cpuMap->request.flags
           && slot->coarse == m_cpuMap->request.coarse && slot->center == m_cpuMap->request.center;
     };
     const bool upload = back >= 0 && m_cpuMap && m_cpuMap->valid
+        && m_cpuMap->request.settingsRevision == m_settingsRevision
         && m_cpuMap->request.shape == shape && m_cpuMap->request.coarse == coarse
         && (m_buffers.active < 0 || !matches(m_slots[m_buffers.active]));
 
@@ -491,6 +583,7 @@ namespace dxvk
 
       slot->layoutInit = true;
       slot->shape = shape;
+      slot->settingsRevision = mapRequest.settingsRevision;
       slot->flags = mapRequest.flags;
       slot->coarse = mapRequest.coarse;
       slot->center = mapRequest.center;
@@ -502,6 +595,8 @@ namespace dxvk
     // During startup or a render-target change, use full-rate rendering until
     // a compatible attachment is ready rather than waiting for an upload.
     if (!m_cpuMap || !m_cpuMap->valid || m_buffers.active < 0
+        || m_cpuMap->request.settingsRevision != m_settingsRevision
+        || m_slots[m_buffers.active]->settingsRevision != m_settingsRevision
         || m_slots[m_buffers.active]->shape != shape || m_slots[m_buffers.active]->coarse != coarse)
       return false;
 
@@ -512,12 +607,12 @@ namespace dxvk
     //  - normal: magenta dots at the displayed attachment's saved gaze,
     //    including its upload latency and tile-granularity update caching.
     //  - FAKE=grid: 8 differently colored squares at known framebuffer positions
-    if ((m_dot || m_grid) && sbs)
+    if ((dot || grid) && sbs)
     {
       g_gazeDot.passActive = true;
       g_gazeDot.width = int32_t(extent.width);
       g_gazeDot.height = int32_t(extent.height);
-      g_gazeDot.radius = m_dotRadius;
+      g_gazeDot.radius = dotRadius;
       g_gazeDot.x[0] = front->dotCenter[0];
       g_gazeDot.y[0] = front->dotCenter[1];
       g_gazeDot.x[1] = int32_t(eyeW) + front->dotCenter[2];
@@ -537,7 +632,7 @@ namespace dxvk
         d.rgb[2] = cb;
       };
 
-      if (m_grid)
+      if (grid)
       {
         const int32_t sz = 70;
         add(0.03f, 0.06f, sz, 1.0f, 0.0f, 0.0f); // top-left corner      red
@@ -551,8 +646,8 @@ namespace dxvk
       }
       else
       {
-        add(float(g_gazeDot.x[0]) / float(extent.width), float(g_gazeDot.y[0]) / float(extent.height), m_dotRadius, 1.0f, 0.0f, 1.0f);
-        add(float(g_gazeDot.x[1]) / float(extent.width), float(g_gazeDot.y[1]) / float(extent.height), m_dotRadius, 1.0f, 0.0f, 1.0f);
+        add(float(g_gazeDot.x[0]) / float(extent.width), float(g_gazeDot.y[0]) / float(extent.height), dotRadius, 1.0f, 0.0f, 1.0f);
+        add(float(g_gazeDot.x[1]) / float(extent.width), float(g_gazeDot.y[1]) / float(extent.height), dotRadius, 1.0f, 0.0f, 1.0f);
       }
     }
 

@@ -503,7 +503,7 @@ namespace dxvk {
     if (state.cbUseDynamicBlendConstants)
       dynamicStates.push_back(VK_DYNAMIC_STATE_BLEND_CONSTANTS);
 
-    if (dxvkGazeVrsEnabled(m_device))
+    if (dxvkGazeVrsSupported(m_device))
       dynamicStates.push_back(VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR);
 
     VkPipelineDynamicStateCreateInfo dyInfo = { VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
@@ -529,6 +529,9 @@ namespace dxvk {
 
     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO, &state.rtInfo };
     flags.flags = VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR;
+
+    if (dxvkGazeVrsSupported(m_device))
+      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
 
     if (state.feedbackLoop & VK_IMAGE_ASPECT_COLOR_BIT)
       flags.flags |= VK_PIPELINE_CREATE_2_COLOR_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
@@ -825,7 +828,7 @@ namespace dxvk {
       }
     }
 
-    if (dxvkGazeVrsEnabled(device))
+    if (dxvkGazeVrsSupported(device))
       dyStates[dyInfo.dynamicStateCount++] = VK_DYNAMIC_STATE_FRAGMENT_SHADING_RATE_KHR;
 
     if (dyInfo.dynamicStateCount)
@@ -1393,6 +1396,9 @@ namespace dxvk {
     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO };
     flags.flags = vs.linkFlags | fs.linkFlags;
 
+    if (dxvkGazeVrsSupported(m_device))
+      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
+
     if (m_device->canUseDescriptorHeap())
       flags.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_HEAP_BIT_EXT;
 
@@ -1476,6 +1482,9 @@ namespace dxvk {
       stageInfo.addStage(m_shaders.fs->metadata(), getShaderCode(*m_shaders.fs, key.shState.fsInfo), &key.scState.scInfo);
 
     VkPipelineCreateFlags2CreateInfo flags = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO };
+
+    if (dxvkGazeVrsSupported(m_device))
+      flags.flags |= VK_PIPELINE_CREATE_2_RENDERING_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR;
 
     if (!m_flags.test(DxvkGraphicsPipelineFlag::HasRasterizerDiscard)) {
       if (key.foState.feedbackLoop & VK_IMAGE_ASPECT_COLOR_BIT)

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "dxvk_gaze_control.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -22,7 +24,9 @@ namespace dxvk
     std::array<uint32_t, 2> texel = {16u, 16u};
     std::array<float, 2> fx = {}, fy = {};
     std::array<int32_t, 4> center = {}, dotCenter = {};
-    uint32_t flags = 0u, coarse = 5u;
+    uint32_t flags = 0u, coarse = 5u, mid = 5u;
+    uint64_t settingsRevision = 0u;
+    gaze_control::Settings settings;
     float r1 = 0.20f, r2 = 0.40f;
     float fullArea = -1.0f, midArea = -1.0f;
 
@@ -30,7 +34,8 @@ namespace dxvk
     {
       // Preserve the existing tile-granularity gaze update cache.
       return shape == other.shape && texel == other.texel
-          && center == other.center && flags == other.flags && coarse == other.coarse
+          && center == other.center && flags == other.flags && coarse == other.coarse && mid == other.mid
+          && settingsRevision == other.settingsRevision
           && r1 == other.r1 && r2 == other.r2
           && fullArea == other.fullArea && midArea == other.midArea;
     }
@@ -64,7 +69,7 @@ namespace dxvk
     };
     const float r1 = radius(request.fullArea, request.r1);
     const float r2 = radius(request.midArea, request.r2);
-    const uint32_t mid = std::min(5u, request.coarse);
+    const uint32_t mid = std::min(request.mid, request.coarse);
     for (uint32_t l = 0u; l < layers; l++)
     {
       for (uint32_t ty = 0u; ty < tilesY; ty++)
@@ -124,6 +129,14 @@ namespace dxvk
     }
 
     bool failed() const { return m_failed.load(std::memory_order_acquire); }
+
+    void pause() {
+      std::unique_lock<Mutex> lock(m_mutex, std::try_to_lock);
+      if (lock.owns_lock()) {
+        m_requested = false;
+        m_hasJob = false;
+      }
+    }
 
     // Never wait on the render thread, even for the mailbox mutex. Requests
     // replace the queued request; a running job is allowed to finish so that

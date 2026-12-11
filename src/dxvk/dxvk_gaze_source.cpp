@@ -141,6 +141,18 @@ namespace dxvk
 
   bool DxvkGazeSource::generate(const GazeMapRequest &pass, GazeMap &result)
   {
+    using namespace gaze_control;
+    const auto& settings = pass.settings;
+    const bool debug = settings.number(Debug, m_debug) != 0u;
+    const bool flipY = settings.number(FlipY, m_flipY) != 0u;
+    const bool swapEyes = settings.number(SwapEyes, m_swapEyes) != 0u;
+    const float gainY = settings.real(GainY, m_gainY);
+    const float fixedY = settings.real(FixedY, m_fixedY);
+    const auto fake = settings.number(Fake, uint32_t(m_fake));
+    const std::array<int32_t, 2> forceFlipX = {
+      settings.tri(FlipXL, m_forceFlipX[0]), settings.tri(FlipXR, m_forceFlipX[1])};
+    const std::array<int32_t, 2> forceFlipY = {
+      settings.tri(FlipYL, m_forceFlipY[0]), settings.tri(FlipYR, m_forceFlipY[1])};
     const auto now = std::chrono::steady_clock::now();
     const uint32_t width = pass.shape[0], height = pass.shape[1];
     const uint32_t texelWidth = pass.texel[0], texelHeight = pass.texel[1];
@@ -149,20 +161,20 @@ namespace dxvk
     const uint32_t tilesY = (height + texelHeight - 1u) / texelHeight;
     Gaze g = {};
 
-    if (m_fake)
+    if (fake)
     {
       float t = std::chrono::duration<float>(now.time_since_epoch()).count();
       float a = 0.35f * std::sin(t * 6.2831853f / 6.0f);
       float b = 0.35f * std::cos(t * 6.2831853f / 6.0f);
       float x = 0.5f, y = 0.5f;
 
-      if (m_fake == 1)
+      if (fake == 1)
         x += a;
-      else if (m_fake == 2)
+      else if (fake == 2)
         y += a;
-      else if (m_fake == 4)
-        y = m_fixedY; // fixed spot, no motion
-      else if (m_fake == 5)
+      else if (fake == 4)
+        y = fixedY; // fixed spot, no motion
+      else if (fake == 5)
       {
       } // grid: fixed center
       else
@@ -179,7 +191,7 @@ namespace dxvk
     }
     else if (!readGaze(g))
     {
-      if (m_debug && !m_loggedNoGaze)
+      if (debug && !m_loggedNoGaze)
       {
         m_loggedNoGaze = true;
         Logger::info("GazeVRS: candidate pass but no valid gaze data");
@@ -199,13 +211,13 @@ namespace dxvk
       m_winMaxX[e] = std::max(m_winMaxX[e], g.cx[e]);
     }
 
-    if (m_gainY != 1.0f)
+    if (gainY != 1.0f)
     {
       for (uint32_t e = 0; e < 2u; e++)
-        g.cy[e] = std::clamp(0.5f + (g.cy[e] - 0.5f) * m_gainY, 0.0f, 1.0f);
+        g.cy[e] = std::clamp(0.5f + (g.cy[e] - 0.5f) * gainY, 0.0f, 1.0f);
     }
 
-    if (m_swapEyes)
+    if (swapEyes)
     {
       std::swap(g.cx[0], g.cx[1]);
       std::swap(g.cy[0], g.cy[1]);
@@ -220,16 +232,16 @@ namespace dxvk
 
     for (uint32_t e = 0; e < 2u; e++)
     {
-      bool flipX = m_forceFlipX[e] >= 0 ? m_forceFlipX[e] != 0 : g.flipX[e] != 0;
-      bool flipY = m_forceFlipY[e] >= 0 ? m_forceFlipY[e] != 0 : g.flipY[e] != 0;
+      bool flipX = forceFlipX[e] >= 0 ? forceFlipX[e] != 0 : g.flipX[e] != 0;
+      bool eyeFlipY = forceFlipY[e] >= 0 ? forceFlipY[e] != 0 : g.flipY[e] != 0;
 
-      if (m_flipY)
-        flipY = !flipY;
+      if (flipY)
+        eyeFlipY = !eyeFlipY;
 
       fx[e] = flipX ? 1.0f - g.cx[e] : g.cx[e];
-      fy[e] = flipY ? 1.0f - g.cy[e] : g.cy[e];
+      fy[e] = eyeFlipY ? 1.0f - g.cy[e] : g.cy[e];
 
-      flags |= (flipX ? 1u : 0u) << (e * 2u) | (flipY ? 1u : 0u) << (e * 2u + 1u);
+      flags |= (flipX ? 1u : 0u) << (e * 2u) | (eyeFlipY ? 1u : 0u) << (e * 2u + 1u);
     }
 
     const float eyeW = sbs ? float(width) * 0.5f : float(width);
@@ -243,7 +255,7 @@ namespace dxvk
         center[0] / int32_t(texelWidth), center[1] / int32_t(texelHeight),
         center[2] / int32_t(texelWidth), center[3] / int32_t(texelHeight)};
 
-    if (m_debug && now >= m_nextGazeLog)
+    if (debug && now >= m_nextGazeLog)
     {
       m_nextGazeLog = now + std::chrono::seconds(1);
       Logger::info(str::format("GazeVRS: ", sbs ? "sbs " : "array ", width, "x", height,
@@ -253,7 +265,7 @@ namespace dxvk
                                " tiles ", tilesX, "x", tilesY));
       Logger::info(str::format("GazeVRS: raw range last 1s: cx L[", m_winMinX[0], ",", m_winMaxX[0],
                                "] R[", m_winMinX[1], ",", m_winMaxX[1], "]  cy L[", m_winMin[0], ",", m_winMax[0],
-                               "] R[", m_winMin[1], ",", m_winMax[1], "]  gainY=", m_gainY));
+                               "] R[", m_winMin[1], ",", m_winMax[1], "]  gainY=", gainY));
 
       for (uint32_t e = 0; e < 2u; e++)
       {

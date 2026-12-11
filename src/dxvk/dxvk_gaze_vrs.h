@@ -1,6 +1,7 @@
 #pragma once
 
 #include "dxvk_gaze_buffer.h"
+#include "dxvk_gaze_control.h"
 
 #include <array>
 #include <chrono>
@@ -17,7 +18,7 @@ namespace dxvk
   class DxvkCommandList;
   struct GazeMap;
 
-  bool dxvkGazeVrsEnabled(const DxvkDevice *device);
+  bool dxvkGazeVrsSupported(const DxvkDevice *device);
 
   class DxvkGazeVrs
   {
@@ -54,6 +55,7 @@ namespace dxvk
       Rc<sync::Fence> completion = new sync::Fence();
       bool layoutInit = false;
       std::array<uint32_t, 5> shape = {};
+      uint64_t settingsRevision = 0u;
       uint32_t flags = ~0u;
       uint32_t coarse = ~0u;
       std::array<int32_t, 4> center = {-1, -1, -1, -1};
@@ -62,6 +64,12 @@ namespace dxvk
     std::array<Rc<Slot>, 2> m_slots;
     GazeVrsBufferState m_buffers;
     bool m_ok = false;
+    bool m_initialized = false;
+    bool m_enabled = false;
+    struct Control;
+    std::shared_ptr<Control> m_control;
+    gaze_control::Settings m_settings;
+    uint64_t m_settingsRevision = 0u;
     struct Worker;
     std::unique_ptr<Worker> m_mapWorker;
     std::unique_ptr<GazeMap> m_cpuMap;
@@ -77,8 +85,9 @@ namespace dxvk
     float m_midArea = -1.0f;
     uint32_t m_coarse = 5u; // raw rate code of the outer zone, 5 = 2x2, 10 = 4x4
     bool m_autoCoarse = false;
-    uint32_t m_autoCoarseRate = 0u;
-    VkSampleCountFlagBits m_autoCoarseSamples = VkSampleCountFlagBits(0);
+    uint32_t m_coarseRate = 0u, m_midRate = 0u;
+    uint32_t m_requestedRate = 0u;
+    VkSampleCountFlagBits m_rateSamples = VkSampleCountFlagBits(0);
     uint32_t m_minSize = 700u;
     bool m_debug = false;
     bool m_dot = false;

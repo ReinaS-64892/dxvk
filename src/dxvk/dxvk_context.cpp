@@ -6556,6 +6556,7 @@ namespace dxvk {
     // so unconditionally use secondary command buffers on all tiler setups.
     bool useSecondaryCmdBuffer = m_device->perfHints().preferRenderPassOps;
 
+    bool gazeVrsActive = false;
     if (useSecondaryCmdBuffer) {
       // Begin secondary command buffer on tiling GPUs so that subsequent
       // resolve, discard and clear commands can modify render pass ops.
@@ -6566,9 +6567,7 @@ namespace dxvk {
       m_cmd->beginSecondaryCommandBuffer(inheritance);
     } else {
       // Gaze-driven VRS: attach a shading rate image to eye passes
-      bool gazeVrsActive = false;
-
-      if (dxvkGazeVrsEnabled(m_device.ptr())) {
+      if (dxvkGazeVrsSupported(m_device.ptr())) {
         if (!m_gazeVrs)
           m_gazeVrs = std::make_unique<DxvkGazeVrs>(m_device.ptr());
 
@@ -6584,7 +6583,7 @@ namespace dxvk {
           gazeInfo);
 
         if (gazeVrsActive) {
-          renderingInfo.pNext = &gazeInfo;
+          gazeInfo.pNext = std::exchange(renderingInfo.pNext, &gazeInfo);
 
           static uint32_t gazeVpLogCount = 0u;
 
@@ -6602,15 +6601,18 @@ namespace dxvk {
         }
       }
 
-      if (m_gazeVrs) {
-        VkExtent2D fragmentSize = { 1u, 1u };
-        VkFragmentShadingRateCombinerOpKHR combiner[2] = {
-          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
-          VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR };
-        m_cmd->cmdSetFragmentShadingRate(&fragmentSize, combiner);
-      }
-
       m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderingInfo);
+    }
+
+    // Pipelines declare the dynamic state based on device support so IPC can
+    // enable VRS without replacing already compiled pipelines.
+    if (dxvkGazeVrsSupported(m_device.ptr())) {
+      VkExtent2D fragmentSize = { 1u, 1u };
+      VkFragmentShadingRateCombinerOpKHR combiner[2] = {
+        VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR,
+        gazeVrsActive ? VK_FRAGMENT_SHADING_RATE_COMBINER_OP_REPLACE_KHR
+                      : VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR };
+      m_cmd->cmdSetFragmentShadingRate(&fragmentSize, combiner);
     }
 
     if (lateClearCount) {
