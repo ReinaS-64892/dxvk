@@ -102,6 +102,11 @@ static void testManualLocalSize() {
   assert(coarse < triangleCount(100, 0));
   assert(coarse < triangleCount(200, 25));
   assert(triangleCount(0, 0) > 1);
+  auto normal = triangleCount(10000, 100);
+  assert(minimumManualSubdivisionTriangles(geometry) <= normal);
+  geometry.manualWorldSize = 100000000;
+  geometry.manualSplitSize = 0;
+  assert(minimumManualSubdivisionTriangles(geometry) > (320u << 20) / (3 * (sizeof(Point) + sizeof(uint32_t))));
 }
 
 static void testPackedVertexAttributes() {

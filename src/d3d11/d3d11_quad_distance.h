@@ -50,6 +50,8 @@ namespace dxvk {
     std::vector<uint32_t> indices;
   };
 
+  double minimumManualSubdivisionTriangles(const D3D11QuadDistanceGeometry& geometry);
+
   bool subdivideQuadByDistance(
     const D3D11QuadDistanceGeometry& geometry, const D3D11QuadDistanceView& view,
     const std::function<bool(const D3D11QuadDistanceMesh&)>& upload);

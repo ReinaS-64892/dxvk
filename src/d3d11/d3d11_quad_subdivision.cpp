@@ -387,13 +387,40 @@ namespace dxvk {
         loadQuad(quad, geometry);
       }
 
+      bool manual = entry.view.local && geometry.manualWorldSize > 0.0;
+      auto reportManualBudget = [&] (double minimumTriangles) {
+        Logger::warn(str::format("D3D11 quad distance: manual subdivision input too fine for the mesh budget",
+          ", world size ", geometry.manualWorldSize, " m, split size ",
+          geometry.manualSplitSize > 0.0 ? geometry.manualSplitSize : 10.0,
+          geometry.manualSplitSize > 0.0 ? " m" : " m (default)",
+          ", at least ", std::ceil(minimumTriangles), " triangles, budget ", LargeMeshBudget >> 20, " MiB",
+          ", VS ", entry.key->shaders[0].toString(), ", PS ", entry.key->shaders[1].toString()));
+      };
+      constexpr size_t TriangleVertices = 3;
+      size_t bytesPerTriangle = TriangleVertices * (size_t(quad.stride) + sizeof(uint32_t));
+      if (manual) {
+        double minimumTriangles = minimumManualSubdivisionTriangles(geometry);
+        if (minimumTriangles > LargeMeshBudget / bytesPerTriangle) {
+          reportManualBudget(minimumTriangles);
+          Mesh rejected;
+          rejected.manualInputTooFine = true;
+          return rejected;
+        }
+      }
+
       D3D11QuadDistanceMesh result;
+      bool manualInputTooFine = false;
       bool complete = subdivideQuadByDistance(geometry, entry.view, [&] (const D3D11QuadDistanceMesh& part) {
         if (stopping || result.indices.size() + part.indices.size() > UINT32_MAX)
           return false;
         if ((entry.view.local || (entry.key && !entry.key->streams.empty())) && result.vertices.size() + part.vertices.size()
          + (result.indices.size() + part.indices.size()) * sizeof(uint32_t) > LargeMeshBudget) {
-          Logger::warn("D3D11 quad distance: subdivision exceeded the mesh memory budget");
+          if (manual) {
+            reportManualBudget(double(result.indices.size() + part.indices.size()) / TriangleVertices);
+            manualInputTooFine = true;
+          } else {
+            Logger::warn("D3D11 quad distance: subdivision exceeded the mesh memory budget");
+          }
           return false;
         }
 
@@ -403,8 +430,11 @@ namespace dxvk {
           result.indices.push_back(base + index);
         return true;
       });
-      if (!complete || stopping)
-        return { };
+      if (!complete || stopping) {
+        Mesh rejected;
+        rejected.manualInputTooFine = manualInputTooFine;
+        return rejected;
+      }
 
       const auto& device = entry.device;
       auto ctx = device->createContext();
@@ -1899,6 +1929,8 @@ namespace dxvk {
       } else {
         mesh = m_distance->get(device.GetDXVKDevice(), quad, view, evaluated);
       }
+      if (mesh.manualInputTooFine)
+        return { };
       if (evaluated && !mesh.indexCount)
         return unsupported(&Counters::meshUnavailable, view.local
           ? "worker produced no local-coordinate mesh" : "worker produced no mesh for the current distance cell");

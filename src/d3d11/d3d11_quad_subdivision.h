@@ -49,6 +49,7 @@ namespace dxvk {
       uint32_t indexCount = 0;
       uint32_t slot = 0;
       std::shared_ptr<const std::vector<VertexStream>> streams = nullptr;
+      bool manualInputTooFine = false;
     };
 
     struct DrawResult {
