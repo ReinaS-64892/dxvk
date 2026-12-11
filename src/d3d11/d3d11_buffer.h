@@ -241,6 +241,7 @@ namespace dxvk {
 
     std::shared_ptr<uint8_t[]>     m_quadData;
     uint64_t                      m_quadDataEpoch = 0;
+    uint64_t                      m_quadActivationId = 0;
     std::atomic<uint64_t>         m_quadRevision = { 0u };
     std::atomic<uint64_t>         m_quadPendingMapEpoch = { 0u };
     uint64_t                      m_quadMappedEpoch = 0;

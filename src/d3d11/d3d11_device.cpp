@@ -65,6 +65,10 @@ namespace dxvk {
     if (m_d3d11Options.reproducibleCommandStream)
       m_dxvkDevice->setSubmissionTimeout(-1ull);
 
+    m_initializer = new D3D11Initializer(this);
+    m_context     = new D3D11ImmediateContext(this, m_dxvkDevice);
+    m_d3d10Device = new D3D10Device(this, m_context.ptr());
+
     if (!Is11on12) {
       auto control = ReadQuadControl();
       ApplyQuadControl(control, !control.empty());
@@ -76,10 +80,6 @@ namespace dxvk {
         Logger::warn(str::format("D3D11 quad IPC: ", error.what()));
       }
     }
-
-    m_initializer = new D3D11Initializer(this);
-    m_context     = new D3D11ImmediateContext(this, m_dxvkDevice);
-    m_d3d10Device = new D3D10Device(this, m_context.ptr());
   }
   
   
@@ -139,7 +139,8 @@ namespace dxvk {
     if (options.quadSubdivision || options.quadSubdivisionCellSize
      || options.quadSubdivisionDistance || options.quadSubdivisionAnalyze
      || !options.quadSubdivisionAnalysisPath.empty()) {
-      next = std::make_shared<D3D11QuadSubdivision>(options);
+      auto current = GetQuadSubdivision();
+      next = std::make_shared<D3D11QuadSubdivision>(options, current ? current->activationId() : 0);
       if (!next->enabled())
         next.reset();
     }
@@ -164,6 +165,7 @@ namespace dxvk {
     }
 
     D3D11Options options(Config{});
+    options.quadSubdivisionAnalysisPath.clear();
     std::istringstream stream(control);
     std::string protocol, session, extra;
     unsigned enabled = 0, analyze = 0, distance = 0;
@@ -3288,8 +3290,7 @@ namespace dxvk {
       auto buffer = GetCommonBuffer(pResource);
       Rc<DxvkBuffer> dxvkBuffer = buffer->GetBuffer();
 
-      if (m_device->GetQuadSubdivision())
-        buffer->ExposeQuadData();
+      buffer->ExposeQuadData();
 
       LockBuffer(dxvkBuffer);
 

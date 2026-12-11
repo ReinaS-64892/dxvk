@@ -31,6 +31,7 @@ namespace dxvk {
     constexpr size_t MaxCaptureBufferBytes = 16u << 10;
     constexpr uint32_t MaxCaptureSamples = 16;
     std::atomic<uint32_t> g_captureDevice = { 0u };
+    std::atomic<uint64_t> g_bufferEpoch = { 1u };
 
     constexpr std::array<uint32_t, 4> AttributeComponents = { 3, 2, 3, 4 };
     constexpr std::array<uint32_t, 4> AttributeStarts = { 0, 3, 5, 8 };
@@ -542,7 +543,7 @@ namespace dxvk {
   };
 
 
-  D3D11QuadSubdivision::D3D11QuadSubdivision(const D3D11Options& options)
+  D3D11QuadSubdivision::D3D11QuadSubdivision(const D3D11Options& options, uint64_t activationId)
   : m_subdivisions(options.quadSubdivision),
     m_cellSize(options.quadSubdivisionCellSize),
     m_maxSubdivisions(options.quadSubdivisionMaxSubdivisions),
@@ -550,7 +551,9 @@ namespace dxvk {
     m_diagnostics(options.quadSubdivisionAnalyzeFull && options.quadSubdivisionDiagnostics),
     m_liveDirectories(!options.quadSubdivisionAnalysisPath.empty()),
     m_analyze(options.quadSubdivisionAnalyze),
-    m_analyzeFull(options.quadSubdivisionAnalyzeFull) {
+    m_analyzeFull(options.quadSubdivisionAnalyzeFull),
+    m_activationId(activationId ? activationId : g_bufferEpoch.fetch_add(1, std::memory_order_relaxed)),
+    m_bufferEpoch(g_bufferEpoch.fetch_add(1, std::memory_order_relaxed)) {
     std::string_view hidden = m_analyze ? std::string_view(options.quadSubdivisionHide) : std::string_view();
     m_hideAll = hidden == "all";
 
@@ -651,6 +654,11 @@ namespace dxvk {
   }
 
 
+  void D3D11QuadSubdivision::invalidateTrackedBuffers() {
+    m_bufferEpoch.store(g_bufferEpoch.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+  }
+
+
   void D3D11QuadSubdivision::updateBuffer(
           D3D11Buffer& buffer, size_t offset, size_t size, const void* data, bool discard) {
     const auto& desc = *buffer.Desc();
@@ -706,6 +714,7 @@ namespace dxvk {
     }
 
     buffer.m_quadDataEpoch = epoch;
+    buffer.m_quadActivationId = m_activationId;
     buffer.m_quadKnownBegin = begin;
     buffer.m_quadKnownEnd = end;
   }
@@ -749,7 +758,8 @@ namespace dxvk {
 
   D3D11QuadSubdivision::BufferData D3D11QuadSubdivision::bufferData(
           const D3D11Buffer& buffer, uint64_t offset, size_t size) const {
-    if (offset < buffer.m_quadKnownBegin || offset >= buffer.m_quadKnownEnd
+    if (buffer.m_quadActivationId != m_activationId
+     || offset < buffer.m_quadKnownBegin || offset >= buffer.m_quadKnownEnd
      || size > buffer.m_quadKnownEnd - offset || buffer.m_quadDataExternal.load(std::memory_order_relaxed))
       return { };
 

@@ -464,8 +464,7 @@ namespace dxvk {
       if (m_buffer->Desc()->CPUAccessFlags)
         return E_INVALIDARG;
 
-      if (static_cast<D3D11Device*>(device.ptr())->GetQuadSubdivision())
-        m_buffer->ExposeQuadData();
+      m_buffer->ExposeQuadData();
 
       static_cast<D3D11Device*>(device.ptr())->LockBuffer(buffer);
       m_locked.store(true);

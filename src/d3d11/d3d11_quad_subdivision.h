@@ -57,7 +57,7 @@ namespace dxvk {
       bool hidden = false;
     };
 
-    D3D11QuadSubdivision(const D3D11Options& options);
+    D3D11QuadSubdivision(const D3D11Options& options, uint64_t activationId);
     ~D3D11QuadSubdivision();
 
     bool hasLiveProfiles() const { return m_liveDirectories; }
@@ -69,9 +69,9 @@ namespace dxvk {
     void updateBuffer(D3D11Buffer& buffer, size_t offset, size_t size,
                       const void* data, bool discard);
 
-    void invalidateTrackedBuffers() {
-      m_bufferEpoch.fetch_add(1, std::memory_order_relaxed);
-    }
+    uint64_t activationId() const { return m_activationId; }
+
+    void invalidateTrackedBuffers();
 
     bool observesMappedBuffers() const {
       return m_diagnostics || m_liveDirectories || analyzesPlanes();
@@ -198,7 +198,8 @@ namespace dxvk {
 
     std::vector<ReportedQuad> m_reportedPairs;
     std::shared_ptr<std::atomic<size_t>> m_snapshotBytes = std::make_shared<std::atomic<size_t>>(0u);
-    std::atomic<uint64_t> m_bufferEpoch = { 1u };
+    uint64_t m_activationId;
+    std::atomic<uint64_t> m_bufferEpoch;
     std::vector<CachedMesh> m_meshes;
     size_t m_meshBytes = 0;
     Counters m_counts;

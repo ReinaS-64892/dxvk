@@ -183,15 +183,11 @@ namespace dxvk {
     for (uint32_t i = 0; i < NumReadResources; i++)
       launchInfo.insertResource(static_cast<ID3D11Resource*>(pReadResources[i]), DxvkAccess::Read);
 
-    auto* parent = static_cast<D3D11Device*>(m_ctx->GetParentInterface());
-
     for (uint32_t i = 0; i < NumWriteResources; i++) {
       auto resource = static_cast<ID3D11Resource*>(pWriteResources[i]);
 
-      if (parent->GetQuadSubdivision()) {
-        if (auto buffer = GetCommonBuffer(resource))
-          buffer->ExposeQuadData();
-      }
+      if (auto buffer = GetCommonBuffer(resource))
+        buffer->ExposeQuadData();
 
       launchInfo.insertResource(resource, DxvkAccess::Write);
     }
