@@ -27,6 +27,10 @@ namespace dxvk {
       uint32_t offset;
       uint32_t size;
       bool floatingPoint;
+
+      bool operator==(const Field& other) const {
+        return offset == other.offset && size == other.size && floatingPoint == other.floatingPoint;
+      }
     };
 
     // Three positions and three packed vertices per source triangle.

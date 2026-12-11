@@ -1,5 +1,8 @@
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include "d3d11_device_child.h"
 #include "d3d11_quad_subdivision.h"
 
@@ -41,6 +44,12 @@ namespace dxvk {
     uint32_t quadPositionAttribute = MaxNumVertexAttributes;
     Sha1Hash quadSignature = Sha1Digest();
     std::array<D3D11QuadAttribute, MaxNumVertexAttributes> quadAttributes = { };
+    struct QuadAttributeDescription {
+      std::string semantic;
+      uint32_t semanticIndex;
+      DXGI_FORMAT format;
+    };
+    std::vector<QuadAttributeDescription> quadAttributeDescriptions;
 
     bool Compare(
       const D3D11InputLayout*     pOther) const;

@@ -79,6 +79,42 @@ static void testSharedDiagonal() {
     assert(edge.second == 2);
 }
 
+static void testPackedVertexAttributes() {
+  struct Vertex {
+    Point position;
+    uint32_t packed;
+  };
+
+  const std::array<Vertex, 3> source = {
+    Vertex { { 0,0,0 }, 0x11223344u },
+    Vertex { { 64,0,0 }, 0x55667788u },
+    Vertex { { 0,0,64 }, 0x99aabbccu },
+  };
+  const D3D11QuadDistanceView view = { { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }, { 0,0,0 } };
+  D3D11QuadDistanceGeometry geometry;
+  geometry.stride = sizeof(Vertex);
+  geometry.fields = { { 0, sizeof(Point), true }, { offsetof(Vertex, packed), sizeof(uint32_t), false } };
+  for (const auto& vertex : source)
+    geometry.positions.push_back(vertex.position);
+  geometry.vertices.resize(sizeof(source));
+  std::memcpy(geometry.vertices.data(), source.data(), sizeof(source));
+
+  bool foundMidpoint = false;
+  assert(subdivideQuadByDistance(geometry, view, [&] (const D3D11QuadDistanceMesh& mesh) {
+    for (uint32_t index : mesh.indices) {
+      Vertex vertex;
+      std::memcpy(&vertex, mesh.vertices.data() + index * sizeof(Vertex), sizeof(Vertex));
+      assert(std::any_of(source.begin(), source.end(), [&] (const Vertex& original) { return original.packed == vertex.packed; }));
+      if (vertex.position == Point { 32, 0, 0 }) {
+        foundMidpoint = true;
+        assert(vertex.packed == source[0].packed);
+      }
+    }
+    return true;
+  }));
+  assert(foundMidpoint);
+}
+
 static void testProfileMoves() {
   auto root = std::filesystem::temp_directory_path() /
     ("dxvk-quad-profiles-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -133,5 +169,6 @@ static void testProfileMoves() {
 int main() {
   testDistance();
   testSharedDiagonal();
+  testPackedVertexAttributes();
   testProfileMoves();
 }

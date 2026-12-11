@@ -796,6 +796,7 @@ namespace dxvk {
 
       if (m_quadSubdivision) {
         layout->quadSignature = Sha1Hash::compute(isgnChunk.getData(0), isgnChunk.getSize());
+        layout->quadAttributeDescriptions.reserve(attrCount);
 
         uint32_t attribute = 0;
 
@@ -827,6 +828,7 @@ namespace dxvk {
           }
 
           layout->quadAttributes[attribute++] = type;
+          layout->quadAttributeDescriptions.push_back({ std::string(semantic), element.SemanticIndex, element.Format });
         }
       }
 

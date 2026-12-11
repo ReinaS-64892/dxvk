@@ -52,12 +52,26 @@ namespace dxvk {
   struct D3D11QuadSubdivision::DistanceWorker {
     using View = D3D11QuadDistanceView;
 
+    struct VertexFields {
+      std::array<D3D11QuadDistanceGeometry::Field, MaxNumVertexAttributes> fields = { };
+      uint32_t count = 0;
+      bool requireUnitW = false;
+
+      bool operator==(const VertexFields& other) const {
+        return count == other.count && requireUnitW == other.requireUnitW
+            && std::equal(fields.begin(), fields.begin() + count, other.fields.begin());
+      }
+    };
+
     struct PlanarKey {
       std::array<uint64_t, 10> draw;
       D3D11QuadPair shaders;
+      VertexFields fields = { };
+      std::optional<Sha1Hash> capturedVertices = std::nullopt;
 
       bool operator==(const PlanarKey& other) const {
-        return draw == other.draw && shaders == other.shaders;
+        return draw == other.draw && shaders == other.shaders && fields == other.fields
+            && capturedVertices == other.capturedVertices;
       }
     };
 
@@ -106,7 +120,7 @@ namespace dxvk {
     }
 
     Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const View& view, bool& evaluated,
-             std::optional<PlanarKey> key, PlanarSource source) {
+             const std::optional<PlanarKey>& key, PlanarSource source, const uint8_t* captured = nullptr) {
       std::unique_lock lock(mutex, std::try_to_lock);
       if (!lock)
         return { };
@@ -123,6 +137,12 @@ namespace dxvk {
         return { };
 
       try {
+        if (captured) {
+          uint32_t size = source.draw.count * source.draw.stride;
+          auto copy = std::shared_ptr<uint8_t[]>(new uint8_t[size]);
+          std::memcpy(copy.get(), captured, size);
+          source.draw.vertices = { std::move(copy), 0, size, 0 };
+        }
         auto entry = std::make_shared<Entry>();
         entry->quad = quad;
         entry->view = view;
@@ -144,6 +164,49 @@ namespace dxvk {
       lock.unlock();
       ready.notify_one();
       return { };
+    }
+
+    Mesh getCaptured(const Rc<DxvkDevice>& device, const Quad& quad, const View& view,
+                     bool& evaluated, bool& readable, PlanarKey key, PlanarSource source,
+                     BufferData vertices, BufferData indices) {
+      auto& draw = source.draw;
+      uint64_t firstIndex = uint64_t(draw.indexOffset) + uint64_t(draw.first) * draw.indexSize;
+      if (draw.indexSize && (!indices.data || !indices.contains(firstIndex, size_t(draw.count) * draw.indexSize)))
+        return { };
+      if (!vertices.data || draw.count != D3D11QuadPlaneDraw::UnityQuadElements)
+        return { };
+
+      std::array<uint8_t, D3D11QuadPlaneDraw::UnityQuadElements * D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES> packed;
+      uint32_t size = draw.count * draw.stride;
+      std::memset(packed.data(), 0, size);
+      for (uint32_t i = 0; i < draw.count; i++) {
+        int64_t vertex = int64_t(draw.first) + i;
+        if (draw.indexSize) {
+          uint32_t index = 0;
+          std::memcpy(&index, indices.data + (firstIndex - indices.first) + i * draw.indexSize, draw.indexSize);
+          vertex = int64_t(index) + draw.baseVertex;
+        }
+        if (vertex < 0 || vertex > UINT32_MAX)
+          return { };
+        uint64_t offset = uint64_t(draw.vertexOffset) + uint64_t(vertex) * draw.stride;
+        for (uint32_t j = 0; j < key.fields.count; j++) {
+          const auto& field = key.fields.fields[j];
+          if (!vertices.contains(offset + field.offset, field.size))
+            return { };
+          std::memcpy(packed.data() + i * draw.stride + field.offset,
+                      vertices.data + (offset + field.offset - vertices.first), field.size);
+        }
+      }
+
+      key.draw[1] = 0;
+      key.draw[3] = 0;
+      key.capturedVertices = Sha1Hash::compute(packed.data(), size);
+      draw.first = 0;
+      draw.vertexOffset = 0;
+      draw.indexSize = 0;
+      draw.indices = { };
+      readable = true;
+      return get(device, quad, view, evaluated, key, std::move(source), packed.data());
     }
 
     void run() {
@@ -218,6 +281,12 @@ namespace dxvk {
           std::memcpy(output + field.offset, data, field.size);
         }
         std::memcpy(geometry.positions[i].data(), output + entry.quad.attributes[0].offset, 3 * sizeof(float));
+        if (entry.key->fields.requireUnitW) {
+          float w;
+          std::memcpy(&w, output + entry.quad.attributes[0].offset + 3 * sizeof(float), sizeof(w));
+          if (w != 1.0f)
+            return false;
+        }
       }
 
       auto hash = Sha1Hash::compute(geometry.positions.data(), geometry.positions.size() * sizeof(geometry.positions[0]));
@@ -256,6 +325,9 @@ namespace dxvk {
           geometry.fields.push_back({ attr.offset, uint32_t(attr.components * sizeof(float)), true });
       }
       if (entry.key) {
+        const auto& fields = entry.key->fields;
+        if (fields.count)
+          geometry.fields.assign(fields.fields.begin(), fields.fields.begin() + fields.count);
         if (!loadPlanar(entry, geometry))
           return { };
       } else {
@@ -1285,13 +1357,22 @@ namespace dxvk {
     bool reviewed = m_liveProfiles
       && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), sameDraw);
 
-    auto unsupported = [&] (uint64_t Counters::*reason, std::string_view message) {
+    auto unsupported = [&] (uint64_t Counters::*reason, std::string_view message,
+                             const D3D11InputLayout* layout = nullptr, uint32_t attribute = 0, uint32_t stride = 0) {
       count(reason);
       std::pair entry = { pair, message };
       if (reviewed && m_distance && m_reportedDistanceSkips.size() < MaxReportedPairs
        && std::find(m_reportedDistanceSkips.begin(), m_reportedDistanceSkips.end(), entry) == m_reportedDistanceSkips.end()) {
         m_reportedDistanceSkips.push_back(entry);
-        Logger::info(str::format("D3D11 quad distance: skipped verified draw, ", message,
+        auto details = [&] {
+          if (!layout || attribute >= layout->quadAttributeDescriptions.size())
+            return std::string();
+          const auto& description = layout->quadAttributeDescriptions[attribute];
+          auto input = layout->GetInput(attribute).attribute();
+          return str::format(", input ", description.semantic, description.semanticIndex, ", DXGI format ", uint32_t(description.format),
+            ", location ", input.location, ", slot ", input.binding, ", offset ", input.offset, ", stride ", stride);
+        };
+        Logger::info(str::format("D3D11 quad distance: skipped verified draw, ", message, details(),
           ", VS ", vs.toString(), ", PS ", ps.toString()));
       }
       return DrawResult();
@@ -1364,39 +1445,96 @@ namespace dxvk {
     Quad quad;
     quad.stride = vb.stride;
 
+    bool flexible = false;
+    auto mayCopyAttributes = [&] {
+      flexible = approved && m_distance;
+      return flexible;
+    };
     for (uint32_t i = 0; i < layout->GetAttributeCount(); i++) {
       auto attr = layout->GetInput(i).attribute();
       if (attr.binding != vertexBinding)
         continue;
       auto semantic = layout->quadAttributes[i];
 
-      if (semantic == D3D11QuadAttribute::Unsupported)
-        return unsupported(&Counters::attributesUnsupported, "unsupported per-vertex attribute format or layout");
+      if (semantic == D3D11QuadAttribute::Unsupported) {
+        if (mayCopyAttributes())
+          break;
+        return unsupported(&Counters::attributesUnsupported, "unsupported per-vertex semantic or format", layout, i, vb.stride);
+      }
 
       size_t a = size_t(semantic) - 1;
       uint32_t extent = attr.offset + AttributeComponents[a] * sizeof(float);
 
-      if (quad.attributes[a].components || extent > vb.stride)
-        return unsupported(&Counters::attributesUnsupported, "unsupported per-vertex attribute format or layout");
+      if (quad.attributes[a].components) {
+        if (mayCopyAttributes())
+          break;
+        return unsupported(&Counters::attributesUnsupported, "duplicate per-vertex semantic", layout, i, vb.stride);
+      }
+      if (extent > vb.stride)
+        return unsupported(&Counters::attributesUnsupported, "per-vertex attribute extends past the stride", layout, i, vb.stride);
 
       for (const auto& existing : quad.attributes) {
         if (existing.components && attr.offset < existing.offset + existing.components * sizeof(float)
-         && existing.offset < extent)
-          return unsupported(&Counters::attributesUnsupported, "unsupported per-vertex attribute format or layout");
+         && existing.offset < extent) {
+          if (mayCopyAttributes())
+            break;
+          return unsupported(&Counters::attributesUnsupported, "overlapping per-vertex attributes", layout, i, vb.stride);
+        }
       }
 
+      if (flexible)
+        break;
       quad.attributes[a] = { attr.offset, AttributeComponents[a] };
     }
 
-    if (!quad.attributes[0].components)
-      return unsupported(&Counters::attributesUnsupported, "unsupported per-vertex attribute format or layout");
+    DistanceWorker::VertexFields fields;
+    if (flexible) {
+      uint32_t position = layout->quadPositionAttribute;
+      if (position >= attributeCount)
+        return unsupported(&Counters::attributesUnsupported, "POSITION0 uses an unsupported format");
+      auto xyz = layout->GetInput(position).attribute();
+      if (xyz.binding != vertexBinding || xyz.location != transform->positionRegister)
+        return unsupported(&Counters::attributesUnsupported, "POSITION0 does not match the vertex transform", layout, position, vb.stride);
 
-    uint32_t indexSize = indexed ? (ib.format == DXGI_FORMAT_R16_UINT ? 2u : 4u) : 0;
-    if (!planar) {
-      auto known = [&] (const D3D11Buffer& buffer) {
-        auto range = bufferData(buffer, buffer.m_quadKnownBegin, 1);
-        return BufferData { range.data, buffer.m_quadKnownEnd, buffer.m_quadKnownBegin };
+      fields.requireUnitW = xyz.format == VK_FORMAT_R32G32B32A32_SFLOAT && transform->usesPositionW;
+      quad.attributes = { };
+      quad.attributes[0] = { xyz.offset, 3 };
+      auto overlaps = [] (uint32_t a, uint32_t aSize, uint32_t b, uint32_t bSize) {
+        return a < b + bSize && b < a + aSize;
       };
+      for (uint32_t i = 0; i < attributeCount; i++) {
+        auto input = layout->GetInput(i).attribute();
+        if (input.binding != vertexBinding)
+          continue;
+        uint32_t size = uint32_t(lookupFormatInfo(input.format)->elementSize);
+        if (!size || input.offset > vb.stride || size > vb.stride - input.offset)
+          return unsupported(&Counters::attributesUnsupported, "per-vertex attribute extends past the stride", layout, i, vb.stride);
+        bool interpolate = input.format == VK_FORMAT_R32_SFLOAT || input.format == VK_FORMAT_R32G32_SFLOAT
+          || input.format == VK_FORMAT_R32G32B32_SFLOAT || input.format == VK_FORMAT_R32G32B32A32_SFLOAT;
+        if (interpolate && i != position) {
+          for (uint32_t j = 0; j < attributeCount; j++) {
+            auto other = layout->GetInput(j).attribute();
+            if (i != j && other.binding == vertexBinding
+             && overlaps(input.offset, size, other.offset, uint32_t(lookupFormatInfo(other.format)->elementSize))) {
+              interpolate = false;
+              break;
+            }
+          }
+        }
+        fields.fields[fields.count++] = { input.offset, size, interpolate };
+      }
+    }
+
+    if (!quad.attributes[0].components)
+      return unsupported(&Counters::attributesUnsupported, "POSITION0 missing from the per-vertex stream");
+
+    auto known = [&] (const D3D11Buffer& buffer) {
+      auto range = bufferData(buffer, buffer.m_quadKnownBegin, 1);
+      return BufferData { range.data, buffer.m_quadKnownEnd, buffer.m_quadKnownBegin };
+    };
+    uint32_t indexSize = indexed ? (ib.format == DXGI_FORMAT_R16_UINT ? 2u : 4u) : 0;
+    bool buffered = planar || flexible;
+    if (!buffered) {
       auto vertices = known(*vb.buffer.ptr());
       auto indices = indexed ? known(*ib.buffer.ptr()) : BufferData();
       bool mapped = !vertices.data || (indexed && !indices.data);
@@ -1496,7 +1634,7 @@ namespace dxvk {
 
       Mesh mesh;
       bool evaluated = false;
-      if (planar) {
+      if (buffered) {
         auto snapshot = [&] (const D3D11Buffer& buffer) -> D3D11QuadPlaneDraw::Snapshot {
           if (!bufferData(buffer, buffer.m_quadKnownBegin, 1).data)
             return { };
@@ -1507,8 +1645,6 @@ namespace dxvk {
         source.vertices = snapshot(*vb.buffer.ptr());
         if (indexed)
           source.indices = snapshot(*ib.buffer.ptr());
-        if (!source.vertices.bytes || (indexed && !source.indices.bytes))
-          return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
         source.count = draw.indexCount;
         source.first = draw.firstIndex;
         source.baseVertex = draw.vertexOffset;
@@ -1519,9 +1655,25 @@ namespace dxvk {
         DistanceWorker::PlanarKey key = { { vb.buffer->GetCookie(), vb.buffer->m_quadRevision.load(std::memory_order_relaxed),
           indexed ? ib.buffer->GetCookie() : 0, indexed ? ib.buffer->m_quadRevision.load(std::memory_order_relaxed) : 0,
           draw.firstIndex, draw.indexCount, uint32_t(draw.vertexOffset), vb.offset,
-          (uint64_t(indexSize) << 32) | source.indexOffset, m_liveProfileRevision }, pair };
-        mesh = m_distance->get(device.GetDXVKDevice(), quad, *view, evaluated, key,
-          { std::move(source), m_liveProfiles, model.slot, modelOffset });
+          (uint64_t(indexSize) << 32) | source.indexOffset, m_liveProfileRevision }, pair, fields };
+        DistanceWorker::PlanarSource job = { std::move(source), m_liveProfiles, model.slot, modelOffset };
+        if (job.draw.vertices.bytes && (!indexed || job.draw.indices.bytes)) {
+          mesh = m_distance->get(device.GetDXVKDevice(), quad, *view, evaluated, key, std::move(job));
+        } else if (flexible && sixPositions) {
+          auto vertices = known(*vb.buffer.ptr());
+          auto indices = indexed ? known(*ib.buffer.ptr()) : BufferData();
+          if (!vertices.data)
+            vertices = mappedBufferData(*vb.buffer.ptr());
+          if (indexed && !indices.data)
+            indices = mappedBufferData(*ib.buffer.ptr());
+          bool readable = false;
+          mesh = m_distance->getCaptured(device.GetDXVKDevice(), quad, *view, evaluated, readable,
+            std::move(key), std::move(job), vertices, indices);
+          if (!readable)
+            return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
+        } else {
+          return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
+        }
       } else {
         mesh = m_distance->get(device.GetDXVKDevice(), quad, *view, evaluated);
       }
