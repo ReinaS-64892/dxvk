@@ -18,7 +18,8 @@ static void testDistance() {
   const auto camera = readQuadDistanceView(view.model.data(), projection);
   assert((camera && camera->eye == D3D11QuadDistancePoint{ 40,24,8 }));
   assert(!readQuadDistanceView(view.model.data(), view.model.data()));
-  for (const auto [origin, extent, limit] : { std::array{ 0.f, 700.f, 100.f },
+  for (const auto [origin, extent, limit] : { std::array{ 0.f, 64.f, 10.f },
+       std::array{ 550.f, 256.f, 100.f },
        std::array{ 7000.f, 1300.f, 1000.f }, std::array{ 70000.f, 13000.f, 10000.f } }) {
     D3D11QuadDistanceGeometry geometry;
     geometry.positions = { Point{origin,0,0}, Point{origin + extent,0,0}, Point{origin,0,extent} };

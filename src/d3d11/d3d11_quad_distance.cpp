@@ -45,7 +45,8 @@ namespace dxvk {
       auto delta = subtract(end, start);
       double squared = dot(delta, delta);
 
-      if (squared <= 100.0 * 100.0)
+      constexpr double NearEdgeLimit = 10.0;
+      if (squared <= NearEdgeLimit * NearEdgeLimit)
         return false;
 
       double t = std::clamp(-dot(start, delta) / squared, 0.0, 1.0);
@@ -53,8 +54,8 @@ namespace dxvk {
       // Include nearby triangle interiors even when the original edges lie
       // outside the near band. The shared edge alone determines the split.
       double distance = length(closest) - eyeRadius - std::sqrt(squared);
-      double boundary = 1000.0;
-      double limit = 100.0;
+      double boundary = 100.0;
+      double limit = NearEdgeLimit;
       while (distance > boundary) {
         limit = boundary;
         boundary *= 10.0;
