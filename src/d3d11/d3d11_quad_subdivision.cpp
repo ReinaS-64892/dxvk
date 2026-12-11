@@ -35,6 +35,34 @@ namespace dxvk {
     constexpr std::array<uint32_t, 4> AttributeComponents = { 3, 2, 3, 4 };
     constexpr std::array<uint32_t, 4> AttributeStarts = { 0, 3, 5, 8 };
 
+    using Component = D3D11QuadDistanceGeometry::Component;
+
+    Component vertexComponent(VkFormat format) {
+      switch (format) {
+        case VK_FORMAT_R32_SFLOAT:
+        case VK_FORMAT_R32G32_SFLOAT:
+        case VK_FORMAT_R32G32B32_SFLOAT:
+        case VK_FORMAT_R32G32B32A32_SFLOAT: return Component::Float32;
+        case VK_FORMAT_R16_SFLOAT:
+        case VK_FORMAT_R16G16_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_SFLOAT: return Component::Float16;
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8G8_UNORM:
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_UNORM: return Component::UNorm8;
+        case VK_FORMAT_R8_SNORM:
+        case VK_FORMAT_R8G8_SNORM:
+        case VK_FORMAT_R8G8B8A8_SNORM: return Component::SNorm8;
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_R16G16_UNORM:
+        case VK_FORMAT_R16G16B16A16_UNORM: return Component::UNorm16;
+        case VK_FORMAT_R16_SNORM:
+        case VK_FORMAT_R16G16_SNORM:
+        case VK_FORMAT_R16G16B16A16_SNORM: return Component::SNorm16;
+        default: return Component::Copy;
+      }
+    }
+
     template<typename T, typename U>
     T bitCast(U value) {
       static_assert(sizeof(T) == sizeof(U));
@@ -375,7 +403,7 @@ namespace dxvk {
       geometry.stride = quad.stride;
       for (const auto& attr : quad.attributes) {
         if (attr.components)
-          geometry.fields.push_back({ attr.offset, uint32_t(attr.components * sizeof(float)), true });
+          geometry.fields.push_back({ attr.offset, uint32_t(attr.components * sizeof(float)), Component::Float32 });
       }
       if (entry.key) {
         const auto& fields = entry.key->fields;
@@ -1765,20 +1793,19 @@ namespace dxvk {
           return unsupported(&Counters::attributesUnsupported, "per-vertex attribute extends past the stride", layout, i, stride);
         uint32_t streamIndex = streamIndices[input.binding];
         uint32_t packedOffset = packStreams ? streams[streamIndex].packedOffset : 0;
-        bool interpolate = input.format == VK_FORMAT_R32_SFLOAT || input.format == VK_FORMAT_R32G32_SFLOAT
-          || input.format == VK_FORMAT_R32G32B32_SFLOAT || input.format == VK_FORMAT_R32G32B32A32_SFLOAT;
-        if (interpolate && i != position) {
+        auto component = vertexComponent(input.format);
+        if (component != Component::Copy && i != position) {
           for (uint32_t j = 0; j < attributeCount; j++) {
             auto other = layout->GetInput(j).attribute();
-            if (i != j && other.binding == vertexBinding
+            if (i != j && other.binding == input.binding
              && overlaps(input.offset, size, other.offset, uint32_t(lookupFormatInfo(other.format)->elementSize))) {
-              interpolate = false;
+              component = Component::Copy;
               break;
             }
           }
         }
         fields.streams[fields.count] = uint8_t(streamIndex);
-        fields.fields[fields.count++] = { packedOffset + input.offset, size, interpolate };
+        fields.fields[fields.count++] = { packedOffset + input.offset, size, component };
       }
     }
 
@@ -1905,7 +1932,7 @@ namespace dxvk {
           if (!key.fields.count) {
             for (const auto& attribute : quad.attributes) {
               if (attribute.components)
-                key.fields.fields[key.fields.count++] = { attribute.offset, attribute.components * uint32_t(sizeof(float)), true };
+                key.fields.fields[key.fields.count++] = { attribute.offset, attribute.components * uint32_t(sizeof(float)), Component::Float32 };
             }
           }
           auto readableBuffer = [&] (const D3D11Buffer& buffer) {
@@ -1945,6 +1972,22 @@ namespace dxvk {
             mesh.streams ? str::format(", vertex streams ", mesh.streams->size()) : "",
             unboundSlots || constantSlots ? str::format(", kept ", unboundSlots, " unbound and ",
               constantSlots, " zero-stride vertex slots") : ""));
+          if (m_analyzeFull) {
+            std::string inputs;
+            uint32_t fieldIndex = 0;
+            for (uint32_t i = 0; i < attributeCount; i++) {
+              auto slot = layout->GetInput(i).attribute().binding;
+              if (!perVertex[slot])
+                continue;
+
+              auto component = flexible ? fields.fields[fieldIndex++].component : Component::Float32;
+              const auto& description = layout->quadAttributeDescriptions[i];
+              inputs += str::format(", ", description.semantic, description.semanticIndex,
+                " DXGI ", uint32_t(description.format), " slot ", slot,
+                component == Component::Copy ? " copied" : " interpolated");
+            }
+            Logger::info(str::format("D3D11 quad distance: vertex inputs, VS ", vs.toString(), ", PS ", ps.toString(), inputs));
+          }
         }
       }
       return { std::move(mesh), false };

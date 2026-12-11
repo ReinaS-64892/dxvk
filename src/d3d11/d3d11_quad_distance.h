@@ -25,13 +25,15 @@ namespace dxvk {
   D3D11QuadDistanceView localQuadDistanceView();
 
   struct D3D11QuadDistanceGeometry {
+    enum class Component : uint8_t { Copy, Float32, Float16, UNorm8, SNorm8, UNorm16, SNorm16 };
+
     struct Field {
       uint32_t offset;
       uint32_t size;
-      bool floatingPoint;
+      Component component;
 
       bool operator==(const Field& other) const {
-        return offset == other.offset && size == other.size && floatingPoint == other.floatingPoint;
+        return offset == other.offset && size == other.size && component == other.component;
       }
     };
 

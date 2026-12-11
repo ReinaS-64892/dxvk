@@ -11,6 +11,7 @@
 
 using namespace dxvk;
 using Point = std::array<float, 3>;
+using Component = D3D11QuadDistanceGeometry::Component;
 
 static void testDistance() {
   const D3D11QuadDistanceView view = { { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }, { 0,0,0 } };
@@ -24,7 +25,7 @@ static void testDistance() {
     D3D11QuadDistanceGeometry geometry;
     geometry.positions = { Point{origin,0,0}, Point{origin + extent,0,0}, Point{origin,0,extent} };
     geometry.stride = sizeof(Point);
-    geometry.fields = { { 0, sizeof(Point), true } };
+    geometry.fields = { { 0, sizeof(Point), Component::Float32 } };
     geometry.vertices.resize(3 * geometry.stride);
     std::memcpy(geometry.vertices.data(), geometry.positions.data(), geometry.vertices.size());
 
@@ -52,7 +53,7 @@ static void testSharedDiagonal() {
   D3D11QuadDistanceGeometry geometry;
   geometry.positions = { a, b, c, b, d, c };
   geometry.stride = sizeof(Point);
-  geometry.fields = { { 0, sizeof(Point), true } };
+  geometry.fields = { { 0, sizeof(Point), Component::Float32 } };
   geometry.vertices.resize(geometry.positions.size() * geometry.stride);
   std::memcpy(geometry.vertices.data(), geometry.positions.data(), geometry.vertices.size());
 
@@ -83,7 +84,7 @@ static void testManualLocalSize() {
   D3D11QuadDistanceGeometry geometry;
   geometry.positions = { Point{0,0,0}, Point{2,0,0}, Point{0,0,2} };
   geometry.stride = sizeof(Point);
-  geometry.fields = { { 0, sizeof(Point), true } };
+  geometry.fields = { { 0, sizeof(Point), Component::Float32 } };
   geometry.vertices.resize(geometry.positions.size() * sizeof(Point));
   std::memcpy(geometry.vertices.data(), geometry.positions.data(), geometry.vertices.size());
 
@@ -113,17 +114,26 @@ static void testPackedVertexAttributes() {
   struct Vertex {
     Point position;
     uint32_t packed;
+    uint16_t halfUv[2];
+    uint8_t normalizedUv;
+    int16_t signedUv;
   };
 
   const std::array<Vertex, 3> source = {
-    Vertex { { 0,0,0 }, 0x11223344u },
-    Vertex { { 64,0,0 }, 0x55667788u },
-    Vertex { { 0,0,64 }, 0x99aabbccu },
+    Vertex { { 0,0,0 }, 0x11223344u, { 0x0000, 0xbc00 }, 0, -32768 },
+    Vertex { { 64,0,0 }, 0x55667788u, { 0x3c00, 0x3c00 }, 255, 32767 },
+    Vertex { { 0,0,64 }, 0x99aabbccu, { 0x0000, 0x3c00 }, 0, 0 },
   };
   const D3D11QuadDistanceView view = { { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }, { 0,0,0 } };
   D3D11QuadDistanceGeometry geometry;
   geometry.stride = sizeof(Vertex);
-  geometry.fields = { { 0, sizeof(Point), true }, { offsetof(Vertex, packed), sizeof(uint32_t), false } };
+  geometry.fields = {
+    { 0, sizeof(Point), Component::Float32 },
+    { offsetof(Vertex, packed), sizeof(uint32_t), Component::Copy },
+    { offsetof(Vertex, halfUv), sizeof(Vertex::halfUv), Component::Float16 },
+    { offsetof(Vertex, normalizedUv), sizeof(uint8_t), Component::UNorm8 },
+    { offsetof(Vertex, signedUv), sizeof(int16_t), Component::SNorm16 },
+  };
   for (const auto& vertex : source)
     geometry.positions.push_back(vertex.position);
   geometry.vertices.resize(sizeof(source));
@@ -138,6 +148,9 @@ static void testPackedVertexAttributes() {
       if (vertex.position == Point { 32, 0, 0 }) {
         foundMidpoint = true;
         assert(vertex.packed == source[0].packed);
+        assert(vertex.halfUv[0] == 0x3800 && vertex.halfUv[1] == 0);
+        assert(vertex.normalizedUv == 128);
+        assert(vertex.signedUv == 0);
       }
     }
     return true;

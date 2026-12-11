@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
+
+#include <util/util_float16.h>
 
 #include "d3d11_quad_distance.h"
 
@@ -108,6 +111,37 @@ namespace dxvk {
       return result;
     }
 
+    template<typename T, typename Decode, typename Encode>
+    void interpolateField(uint8_t* output, const uint8_t* source, uint32_t stride,
+                          const D3D11QuadDistanceGeometry::Field& field, const Point& weights,
+                          Decode decode, Encode encode) {
+      for (uint32_t byte = field.offset; byte < field.offset + field.size; byte += sizeof(T)) {
+        double sum = 0.0;
+        for (uint32_t i = 0; i < 3; i++) {
+          if (!weights[i])
+            continue;
+          T value;
+          std::memcpy(&value, source + i * stride + byte, sizeof(value));
+          sum += decode(value) * weights[i];
+        }
+
+        if (std::isfinite(sum)) {
+          T value = encode(sum);
+          std::memcpy(output + byte, &value, sizeof(value));
+        }
+      }
+    }
+
+    template<typename T>
+    void interpolateNormalizedField(uint8_t* output, const uint8_t* source, uint32_t stride,
+                                    const D3D11QuadDistanceGeometry::Field& field, const Point& weights) {
+      constexpr int Maximum = std::numeric_limits<T>::max();
+      constexpr int Minimum = std::numeric_limits<T>::is_signed ? -Maximum : 0;
+      interpolateField<T>(output, source, stride, field, weights,
+        [] (T value) { return double(std::max(+Minimum, int(value))); },
+        [] (double value) { return T(std::clamp(std::round(value), double(Minimum), double(Maximum))); });
+    }
+
     void interpolateVertex(uint8_t* output, const D3D11QuadDistanceGeometry& geometry, size_t base, const Point& weights) {
       const auto* positions = geometry.positions.data() + base;
       const auto* source = geometry.vertices.data() + base * geometry.stride;
@@ -122,25 +156,24 @@ namespace dxvk {
       if (weights[nearest] == 1.0)
         return;
 
+      using Component = D3D11QuadDistanceGeometry::Component;
+      uint32_t stride = geometry.stride;
       for (const auto& field : geometry.fields) {
-        if (!field.floatingPoint)
-          continue;
-
-        for (uint32_t byte = field.offset; byte < field.offset + field.size; byte += sizeof(float)) {
-          double sum = 0.0;
-          bool valid = true;
-          for (uint32_t i = 0; i < 3; i++) {
-            if (!weights[i])
-              continue;
-            float value;
-            std::memcpy(&value, source + i * geometry.stride + byte, sizeof(value));
-            valid &= std::isfinite(value);
-            sum += double(value) * weights[i];
-          }
-          if (valid) {
-            float value = float(sum);
-            std::memcpy(output + byte, &value, sizeof(value));
-          }
+        switch (field.component) {
+          case Component::Float32:
+            interpolateField<float>(output, source, stride, field, weights,
+              [] (float value) { return double(value); }, [] (double value) { return float(value); });
+            break;
+          case Component::Float16:
+            interpolateField<uint16_t>(output, source, stride, field, weights,
+              [] (uint16_t value) { return double(dxbc_spv::util::f16tof32(value)); },
+              [] (double value) { return dxbc_spv::util::f32tof16(float(value)); });
+            break;
+          case Component::UNorm8: interpolateNormalizedField<uint8_t>(output, source, stride, field, weights); break;
+          case Component::SNorm8: interpolateNormalizedField<int8_t>(output, source, stride, field, weights); break;
+          case Component::UNorm16: interpolateNormalizedField<uint16_t>(output, source, stride, field, weights); break;
+          case Component::SNorm16: interpolateNormalizedField<int16_t>(output, source, stride, field, weights); break;
+          case Component::Copy: break;
         }
       }
     }
