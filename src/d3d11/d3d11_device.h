@@ -456,8 +456,10 @@ namespace dxvk {
       return DxvkCsChunkRef(chunk, &m_csChunkPool);
     }
     
-    D3D11QuadSubdivision* GetQuadSubdivision() const {
-      return m_quadSubdivision.get();
+    std::shared_ptr<D3D11QuadSubdivision> GetQuadSubdivision() const {
+      if (likely(!m_quadActive.load(std::memory_order_acquire)))
+        return {};
+      return std::atomic_load_explicit(&m_quadSubdivision, std::memory_order_acquire);
     }
 
     const D3D11Options* GetOptions() const {
@@ -510,7 +512,17 @@ namespace dxvk {
     const DXGIVkFormatTable         m_d3d11Formats;
     const D3D11Options              m_d3d11Options;
 
-    std::unique_ptr<D3D11QuadSubdivision> m_quadSubdivision;
+    std::shared_ptr<D3D11QuadSubdivision> m_quadSubdivision;
+    std::atomic<bool> m_quadActive = { false };
+    dxvk::mutex m_quadIpcMutex;
+    dxvk::condition_variable m_quadIpcWake;
+    bool m_quadIpcStop = false;
+    dxvk::thread m_quadIpcThread;
+
+    void RunQuadIpc(std::string lastControl);
+    std::string ReadQuadControl() const;
+    void ApplyQuadControl(const std::string& control, bool managed);
+    void SetQuadSubdivision(const D3D11Options& options);
 
     DxvkShaderOptions               m_shaderOptions = { };
 

@@ -112,6 +112,7 @@ namespace dxvk {
     bool quadSubdivisionDiagnostics = false;
     bool quadSubdivisionAnalyze = false;
     bool quadSubdivisionAnalyzeFull = false;
+    bool quadSubdivisionManaged = false;
     std::string quadSubdivisionAnalysisPath;
     std::string quadSubdivisionHide;
     std::string quadSubdivisionCapture;

@@ -588,7 +588,7 @@ namespace dxvk {
 
     if (m_analyze || m_liveDirectories) {
       try {
-        m_analysis = std::make_unique<D3D11QuadAnalysis>(options.quadSubdivisionAnalysisPath, !m_analyze);
+        m_analysis = std::make_unique<D3D11QuadAnalysis>(options.quadSubdivisionAnalysisPath, !m_analyze, options.quadSubdivisionManaged);
         if (m_analyze)
           Logger::info(m_analyzeFull ? "D3D11 quad analysis: full mode" : "D3D11 quad analysis: primitive mode");
       } catch (const std::exception& e) {

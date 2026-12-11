@@ -60,6 +60,8 @@ namespace dxvk {
     D3D11QuadSubdivision(const D3D11Options& options);
     ~D3D11QuadSubdivision();
 
+    bool hasLiveProfiles() const { return m_liveDirectories; }
+
     bool enabled() const {
       return m_analysis || m_distance;
     }

@@ -223,3 +223,11 @@ D3D11 フロントエンドは、従来の厳しい形状・入力・状態の�
 `Manual world size (m)` は分割する平面のローカル境界箱の対角線に割り当てる実寸。`Manual split size (m)` は分割後の辺長の目標で、省略時は 10 m。`Manual world size (m)` を省略した場合はローカル座標の既定値を使う。実際のモデル変換と視点を取得できる描画には、通常の距離分割を使う。
 
 手動指定が細かすぎて分割メッシュの予算を超える場合、ログの `manual subdivision input too fine for the mesh budget` に実寸、目標辺長、必要な三角形数の下限、予算、VS・PS ハッシュを出す。
+
+## Manager IPC
+
+Manager は `/dev/shm/vrchat_qs/control` に `RSQS1 <enabled> <analysis> <distance> <session-id>` の1行を送る。解析は 0（無効）、1（primitive）、2（full）、他のフラグは 0 または 1。Wine では既定で `Z:\dev\shm\vrchat_qs` を読み、`DXVK_QS_IPC_PATH` でパスを指定できる。DXVK は100 msごとに確認し、Manager の更新が3秒途切れると無効化する。最初の IPC 接続までは既存の起動設定を使用する。
+
+セッション内の `profiles` は、先頭に `V`（分割対象）または `H`（一時非表示）を付けた既存の Plane analysis report を `0x1e` で区切る。非表示は解析中だけ適用する。解析候補は同セッションの一時ディレクトリ `suggestion/` に返す。ユーザーが承認したレポートを設定ディレクトリに保存するのは Manager の役割。
+
+完全に無効な間は QS 用のシェーダーおよびバッファの情報を採取しない。無効中に作成済みの素材を解析・分割するには、有効化してから再ロードする。

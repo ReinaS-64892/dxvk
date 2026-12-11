@@ -585,10 +585,10 @@ namespace dxvk {
   }
 
 
-  D3D11QuadAnalysis::D3D11QuadAnalysis(std::string path, bool verifiedOnly)
+  D3D11QuadAnalysis::D3D11QuadAnalysis(std::string path, bool verifiedOnly, bool managed)
   : m_verifiedOnly(verifiedOnly) {
     if (!path.empty())
-      m_directories.emplace(str::topath(path.c_str()).c_str());
+      m_directories.emplace(str::topath(path.c_str()), managed);
 
     m_worker = dxvk::thread([this] { run(); });
     m_worker.set_priority(ThreadPriority::Lowest);
@@ -734,7 +734,7 @@ namespace dxvk {
           m_ready.wait(lock, ready);
         }
 
-        if (m_jobs.empty() && m_stopping)
+        if (m_stopping)
           return;
         if (!m_jobs.empty()) {
           job = std::move(m_jobs.front());

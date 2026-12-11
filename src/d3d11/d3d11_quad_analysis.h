@@ -42,7 +42,7 @@ namespace dxvk {
       bool reported = false;
     };
 
-    explicit D3D11QuadAnalysis(std::string path, bool verifiedOnly = false);
+    explicit D3D11QuadAnalysis(std::string path, bool verifiedOnly = false, bool managed = false);
     ~D3D11QuadAnalysis();
 
     Code retainCode(const void* bytecode, size_t size);

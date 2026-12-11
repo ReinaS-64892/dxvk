@@ -3566,7 +3566,7 @@ namespace dxvk {
 
   template<typename ContextType>
   bool D3D11CommonContext<ContextType>::TryQuadDraw(const VkDrawIndexedIndirectCommand& draw, bool indexed) {
-    auto* subdivision = m_parent->GetQuadSubdivision();
+    auto subdivision = m_parent->GetQuadSubdivision();
     if (!subdivision)
       return false;
 
@@ -5913,7 +5913,7 @@ namespace dxvk {
       uint64_t bufferSize = bufferResource->Desc()->ByteWidth;
 
       if constexpr (!IsDeferred) {
-        if (auto* subdivision = m_parent->GetQuadSubdivision()) {
+        if (auto subdivision = m_parent->GetQuadSubdivision()) {
           uint64_t offset = pDstBox ? pDstBox->left : 0u;
           uint64_t end = pDstBox ? pDstBox->right : bufferSize;
 

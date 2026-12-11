@@ -84,19 +84,13 @@ namespace dxvk {
         items.push_back(item);
     }
 
-    void readProfileFile(const std::filesystem::path& path, Role role, D3D11QuadLiveProfiles& profiles) {
-      std::ifstream stream(path, std::ios::binary);
-      std::array<char, MaxFileBytes + 1> contents;
-      stream.read(contents.data(), contents.size());
-      if (stream.bad() || !stream.eof() || size_t(stream.gcount()) > MaxFileBytes)
-        return;
-
-      std::string_view lines(contents.data(), size_t(stream.gcount()));
+    void readProfileContents(std::string_view lines, Role role, D3D11QuadLiveProfiles& profiles) {
+      auto contents = lines;
       bool report = take(lines, '\n') == "# Plane analysis report";
       if (!report && role != Role::Hidden)
         return;
       if (!report)
-        lines = std::string_view(contents.data(), size_t(stream.gcount()));
+        lines = contents;
 
       std::string_view shape;
       uint32_t triangles = 0;
@@ -176,6 +170,16 @@ namespace dxvk {
           triangles, quad, planarTriangles, bool(model), manualWorldSize, manualSplitSize, uint8_t(topologyTag) });
     }
 
+    void readProfileFile(const std::filesystem::path& path, Role role, D3D11QuadLiveProfiles& profiles) {
+      std::ifstream stream(path, std::ios::binary);
+      std::array<char, MaxFileBytes + 1> contents;
+      stream.read(contents.data(), contents.size());
+      if (stream.bad() || !stream.eof() || size_t(stream.gcount()) > MaxFileBytes)
+        return;
+
+      readProfileContents(std::string_view(contents.data(), size_t(stream.gcount())), role, profiles);
+    }
+
     bool isProfileDirectory(const std::filesystem::path& path) {
       std::error_code ignored;
       return std::filesystem::is_directory(std::filesystem::symlink_status(path, ignored));
@@ -221,8 +225,8 @@ namespace dxvk {
     return parseDigest(vs, pair[0]) && parseDigest(trim(text), pair[1]);
   }
 
-  D3D11QuadProfileDirectory::D3D11QuadProfileDirectory(std::filesystem::path root)
-  : m_root(std::move(root)) { }
+  D3D11QuadProfileDirectory::D3D11QuadProfileDirectory(std::filesystem::path root, bool managed)
+  : m_root(std::move(root)), m_managed(managed) { }
 
   bool D3D11QuadProfileDirectory::create(std::error_code& error) const {
     auto verified = m_root / VerifiedFolder.name;
@@ -250,10 +254,30 @@ namespace dxvk {
   }
 
   std::optional<D3D11QuadLiveProfiles> D3D11QuadProfileDirectory::read(std::error_code& error, bool verifiedOnly) const {
+    D3D11QuadLiveProfiles result;
+    if (m_managed) {
+      constexpr size_t MaxPacket = 1u << 20;
+      std::ifstream stream(m_root / "profiles", std::ios::binary);
+      std::string packet(MaxPacket + 1, '\0');
+      stream.read(packet.data(), packet.size());
+      if (stream.bad() || !stream.eof() || size_t(stream.gcount()) > MaxPacket) {
+        error = std::make_error_code(std::errc::io_error);
+        return { };
+      }
+      std::string_view records(packet.data(), size_t(stream.gcount()));
+      while (!records.empty()) {
+        auto record = take(records, '\x1e');
+        if (record.size() < 2 || record.size() > MaxFileBytes + 1)
+          continue;
+        if (record.front() == 'V')
+          readProfileContents(record.substr(1), Role::Verified, result);
+        else if (record.front() == 'H' && !verifiedOnly)
+          readProfileContents(record.substr(1), Role::Hidden, result);
+      }
+      return result;
+    }
     if (!create(error))
       return { };
-
-    D3D11QuadLiveProfiles result;
     for (auto folder : Folders) {
       if (folder.role != Role::Verified && (verifiedOnly || folder.role != Role::Hidden))
         continue;
@@ -314,7 +338,7 @@ namespace dxvk {
 
   bool D3D11QuadProfileDirectory::writeSuggestion(
           const std::string& name, const std::string& contents, std::error_code& error) const {
-    if (!create(error))
+    if (!m_managed && !create(error))
       return false;
 
     for (auto folder : Folders) {

@@ -249,7 +249,7 @@ namespace dxvk {
 
     auto commandList = static_cast<D3D11CommandList*>(pCommandList);
 
-    if (auto* subdivision = m_parent->GetQuadSubdivision())
+    if (auto subdivision = m_parent->GetQuadSubdivision())
       subdivision->invalidateTrackedBuffers();
 
     // Reset dirty binding tracking before submitting any CS chunks.
@@ -322,7 +322,7 @@ namespace dxvk {
       auto buffer = static_cast<D3D11Buffer*>(pResource);
       HRESULT hr = MapBuffer(buffer, MapType, MapFlags, pMappedResource);
 
-      if (auto* subdivision = m_parent->GetQuadSubdivision()) {
+      if (auto subdivision = m_parent->GetQuadSubdivision()) {
         if (SUCCEEDED(hr) && MapType != D3D11_MAP_READ)
           subdivision->onMap(*buffer, MapType);
       }
@@ -338,7 +338,7 @@ namespace dxvk {
   void STDMETHODCALLTYPE D3D11ImmediateContext::Unmap(
           ID3D11Resource*             pResource,
           UINT                        Subresource) {
-    auto* subdivision = m_parent->GetQuadSubdivision();
+    auto subdivision = m_parent->GetQuadSubdivision();
     bool trackMappings = subdivision && subdivision->observesMappedBuffers();
 
     // Quad analysis, diagnostics and mapped profiles need to see buffer unmaps. Otherwise avoid

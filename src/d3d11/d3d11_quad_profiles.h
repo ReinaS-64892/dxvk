@@ -55,7 +55,7 @@ namespace dxvk {
 
   class D3D11QuadProfileDirectory {
   public:
-    explicit D3D11QuadProfileDirectory(std::filesystem::path root);
+    explicit D3D11QuadProfileDirectory(std::filesystem::path root, bool managed = false);
 
     bool create(std::error_code& error) const;
     std::optional<D3D11QuadLiveProfiles> read(std::error_code& error, bool verifiedOnly = false) const;
@@ -64,6 +64,7 @@ namespace dxvk {
 
   private:
     std::filesystem::path m_root;
+    bool m_managed;
     bool writeSuggestion(const std::string& name, const std::string& contents, std::error_code& error) const;
   };
 
