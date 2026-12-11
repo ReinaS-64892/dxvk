@@ -1149,7 +1149,11 @@ namespace dxvk {
     const auto* layout = state.ia.inputLayout.ptr();
     const auto& ib = state.ia.indexBuffer;
 
-    if (!layout || layout->quadPositionAttribute >= layout->GetAttributeCount() || !ib.buffer
+    if (!layout)
+      return false;
+
+    layout->PrepareQuadMetadata();
+    if (layout->quadPositionAttribute >= layout->GetAttributeCount() || !ib.buffer
      || layout->quadSignature != state.vs->quadSignature
      || (ib.format != DXGI_FORMAT_R16_UINT && ib.format != DXGI_FORMAT_R32_UINT))
       return false;
@@ -1434,7 +1438,11 @@ namespace dxvk {
       return false;
 
     const auto* layout = ia.inputLayout.ptr();
-    if (!layout || layout->quadPositionAttribute >= layout->GetAttributeCount())
+    if (!layout)
+      return false;
+
+    layout->PrepareQuadMetadata();
+    if (layout->quadPositionAttribute >= layout->GetAttributeCount())
       return false;
 
     bool unitQuad = primitive && draw.indexCount == D3D11QuadPlaneDraw::UnityQuadElements;
@@ -1710,9 +1718,16 @@ namespace dxvk {
     auto* layout = ia.inputLayout.ptr();
     const auto& ib = ia.indexBuffer;
 
-    if (!layout || layout->quadSignature != state.vs->quadSignature
-     || (indexed && (!ib.buffer || (ib.format != DXGI_FORMAT_R16_UINT && ib.format != DXGI_FORMAT_R32_UINT))))
-      return unsupported(&Counters::layoutUnsupported, "incompatible input layout or index buffer");
+    if (!layout)
+      return unsupported(&Counters::layoutUnsupported, "no input layout bound");
+
+    layout->PrepareQuadMetadata();
+    if (layout->quadSignature != state.vs->quadSignature)
+      return unsupported(&Counters::layoutUnsupported, "input layout signature differs from vertex shader");
+    if (indexed && !ib.buffer)
+      return unsupported(&Counters::layoutUnsupported, "no index buffer bound");
+    if (indexed && ib.format != DXGI_FORMAT_R16_UINT && ib.format != DXGI_FORMAT_R32_UINT)
+      return unsupported(&Counters::layoutUnsupported, "unsupported index buffer format");
 
     const uint32_t attributeCount = layout->GetAttributeCount();
     uint32_t position = layout->quadPositionAttribute;

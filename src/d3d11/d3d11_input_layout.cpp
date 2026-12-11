@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cctype>
+
 #include "d3d11_device.h"
 #include "d3d11_input_layout.h"
 
@@ -60,6 +63,55 @@ namespace dxvk {
   }
   
   
+  void D3D11InputLayout::StoreInputSignature(const void* signature, size_t size,
+          const D3D11_INPUT_ELEMENT_DESC* elements, uint32_t activeAttributes) {
+    const auto* bytes = static_cast<const uint8_t*>(signature);
+    if (size)
+      m_inputSignature.assign(bytes, bytes + size);
+
+    quadAttributeDescriptions.reserve(m_attributeCount);
+    for (uint32_t i : bit::BitMask(activeAttributes)) {
+      const auto& element = elements[i];
+      quadAttributeDescriptions.push_back({ element.SemanticName, element.SemanticIndex, element.Format });
+    }
+  }
+
+
+  void D3D11InputLayout::PrepareQuadMetadata() const {
+    // D3D11 can keep using an input layout that was created while QS was disabled.
+    // Preserve its original signature and classify it only when a QS draw needs it.
+    std::call_once(m_quadMetadataReady, [this] {
+      if (!m_inputSignature.empty()) {
+        quadSignature = Sha1Hash::compute(m_inputSignature.data(), m_inputSignature.size());
+        std::vector<uint8_t>().swap(m_inputSignature);
+      }
+
+      for (uint32_t i = 0; i < quadAttributeDescriptions.size(); i++) {
+        const auto& element = quadAttributeDescriptions[i];
+        if (element.semanticIndex)
+          continue;
+        auto matches = [&] (std::string_view name) {
+          return std::equal(element.semantic.begin(), element.semantic.end(), name.begin(), name.end(), [] (char a, char b) {
+            return std::toupper(static_cast<unsigned char>(a)) == b;
+          });
+        };
+
+        if (matches("POSITION")) {
+          if (element.format == DXGI_FORMAT_R32G32B32_FLOAT || element.format == DXGI_FORMAT_R32G32B32A32_FLOAT)
+            quadPositionAttribute = i;
+          if (element.format == DXGI_FORMAT_R32G32B32_FLOAT)
+            quadAttributes[i] = D3D11QuadAttribute::Position;
+        } else if (matches("TEXCOORD") && element.format == DXGI_FORMAT_R32G32_FLOAT)
+          quadAttributes[i] = D3D11QuadAttribute::Texcoord;
+        else if (matches("NORMAL") && element.format == DXGI_FORMAT_R32G32B32_FLOAT)
+          quadAttributes[i] = D3D11QuadAttribute::Normal;
+        else if (matches("TANGENT") && element.format == DXGI_FORMAT_R32G32B32A32_FLOAT)
+          quadAttributes[i] = D3D11QuadAttribute::Tangent;
+      }
+    });
+  }
+
+
   bool D3D11InputLayout::Compare(const D3D11InputLayout* pOther) const {
     if (m_attributeCount != pOther->m_attributeCount || m_bindingCount != pOther->m_bindingCount)
       return false;

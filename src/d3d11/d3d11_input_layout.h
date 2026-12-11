@@ -1,5 +1,6 @@
 #pragma once
 
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -41,9 +42,14 @@ namespace dxvk {
       return m_inputs[Index];
     }
 
-    uint32_t quadPositionAttribute = MaxNumVertexAttributes;
-    Sha1Hash quadSignature = Sha1Digest();
-    std::array<D3D11QuadAttribute, MaxNumVertexAttributes> quadAttributes = { };
+    void StoreInputSignature(const void* signature, size_t size,
+      const D3D11_INPUT_ELEMENT_DESC* elements, uint32_t activeAttributes);
+
+    void PrepareQuadMetadata() const;
+
+    mutable uint32_t quadPositionAttribute = MaxNumVertexAttributes;
+    mutable Sha1Hash quadSignature = Sha1Digest();
+    mutable std::array<D3D11QuadAttribute, MaxNumVertexAttributes> quadAttributes = { };
     struct QuadAttributeDescription {
       std::string semantic;
       uint32_t semanticIndex;
@@ -59,6 +65,9 @@ namespace dxvk {
     }
     
   private:
+
+    mutable std::once_flag m_quadMetadataReady;
+    mutable std::vector<uint8_t> m_inputSignature;
 
     uint32_t m_attributeCount = 0;
     uint32_t m_bindingCount = 0;

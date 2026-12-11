@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <cctype>
 #include <string_view>
 #include <cstring>
 #include <filesystem>
@@ -917,49 +916,15 @@ namespace dxvk {
       if (!ppInputLayout)
         return S_FALSE;
 
-      auto layout = new D3D11InputLayout(this,
+      auto layout = std::make_unique<D3D11InputLayout>(this,
         attrCount, attrList.data(), bindCount, bindList.data());
 
-      if (auto subdivision = GetQuadSubdivision()) {
-        layout->quadSignature = Sha1Hash::compute(isgnChunk.getData(0), isgnChunk.getSize());
-        layout->quadAttributeDescriptions.reserve(attrCount);
+      layout->StoreInputSignature(isgnChunk.getData(0), isgnChunk.getSize(), pInputElementDescs, attrMask);
 
-        uint32_t attribute = 0;
-
-        for (uint32_t i : bit::BitMask(attrMask)) {
-          const auto& element = pInputElementDescs[i];
-          std::string_view semantic = element.SemanticName;
-          auto matches = [&] (std::string_view name) {
-            return std::equal(semantic.begin(), semantic.end(), name.begin(), name.end(), [] (char a, char b) {
-              return std::toupper(static_cast<unsigned char>(a)) == b;
-            });
-          };
-
-          auto type = D3D11QuadAttribute::Unsupported;
-
-          if (!element.SemanticIndex) {
-            if (matches("POSITION")) {
-              if (element.Format == DXGI_FORMAT_R32G32B32_FLOAT
-               || element.Format == DXGI_FORMAT_R32G32B32A32_FLOAT)
-                layout->quadPositionAttribute = attribute;
-
-              if (element.Format == DXGI_FORMAT_R32G32B32_FLOAT)
-                type = D3D11QuadAttribute::Position;
-            } else if (matches("TEXCOORD") && element.Format == DXGI_FORMAT_R32G32_FLOAT)
-              type = D3D11QuadAttribute::Texcoord;
-            else if (matches("NORMAL") && element.Format == DXGI_FORMAT_R32G32B32_FLOAT)
-              type = D3D11QuadAttribute::Normal;
-            else if (matches("TANGENT") && element.Format == DXGI_FORMAT_R32G32B32A32_FLOAT)
-              type = D3D11QuadAttribute::Tangent;
-          }
-
-          layout->quadAttributes[attribute++] = type;
-          layout->quadAttributeDescriptions.push_back({ std::string(semantic), element.SemanticIndex, element.Format });
-        }
-      }
-
-      *ppInputLayout = ref(layout);
+      *ppInputLayout = ref(layout.release());
       return S_OK;
+    } catch (const std::bad_alloc&) {
+      return E_OUTOFMEMORY;
     } catch (const DxvkError& e) {
       Logger::err(e.message());
       return E_INVALIDARG;
