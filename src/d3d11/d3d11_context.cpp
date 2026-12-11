@@ -3590,13 +3590,18 @@ namespace dxvk {
       cIndex = ib.buffer ? ib.buffer->GetBufferSlice(ib.offset) : DxvkBufferSlice(),
       cInstances = draw.instanceCount,
       cFirstInstance = draw.firstInstance,
+      cStrip = m_state.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
       cStride = vb.stride,
       cIndexType = ib.format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32
     ] (DxvkContext* ctx) mutable {
       ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cMesh.vertices), cStride);
       ctx->bindIndexBuffer(Forwarder::move(cMesh.indices), cMesh.indexType);
+      if (cStrip)
+        ctx->setInputAssemblyState(DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false));
       VkDrawIndexedIndirectCommand replacement = { cMesh.indexCount, cInstances, 0u, 0, cFirstInstance };
       ctx->drawIndexed(1u, &replacement);
+      if (cStrip)
+        ctx->setInputAssemblyState(DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, true));
       ctx->bindIndexBuffer(Forwarder::move(cIndex), cIndexType);
       ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cVertex), cStride);
     });

@@ -167,6 +167,8 @@ namespace dxvk {
       return false;
 
     size_t count = geometry.positions.size() / 3;
+    if (!geometry.selectedTriangles.empty() && geometry.selectedTriangles.size() != count)
+      return false;
     bool subdivided = false;
     constexpr size_t PartBytes = 4u << 20;
     const size_t TriangleBytes = 3 * (geometry.stride + sizeof(uint32_t));
@@ -196,7 +198,7 @@ namespace dxvk {
         stack.pop_back();
         uint32_t longest = 3;
         double longestSquared = 0.0;
-        for (uint32_t j = 0; j < 3; j++) {
+        for (uint32_t j = 0; j < 3 && (geometry.selectedTriangles.empty() || geometry.selectedTriangles[i]); j++) {
           const auto& a = triangle[j].world;
           const auto& b = triangle[(j + 1) % 3].world;
           auto delta = subtract(b, a);

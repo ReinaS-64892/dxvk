@@ -37,6 +37,7 @@ namespace dxvk {
     std::vector<std::array<float, 3>> positions;
     std::vector<uint8_t> vertices;
     std::vector<Field> fields;
+    std::vector<uint8_t> selectedTriangles;
     uint32_t stride = 0;
   };
 

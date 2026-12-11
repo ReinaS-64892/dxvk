@@ -102,7 +102,6 @@ namespace dxvk {
       Position a;
       Position b;
       uint32_t triangle;
-      bool forward;
     };
 
     struct Triangle {
@@ -131,13 +130,8 @@ namespace dxvk {
     }
   }
 
-  bool matchesQuadReport(const std::array<float, 3>* positions, const Sha1Hash& geometry) {
-    constexpr size_t Count = D3D11QuadPlaneDraw::UnityQuadElements;
-    return matchesPrimitiveGrid<1>(positions, Count, 1, 2)
-        && Sha1Hash::compute(positions, Count * sizeof(*positions)) == geometry;
-  }
-
-  static D3D11QuadPlaneMeasurement measurePlane(const std::vector<std::array<float, 3>>& positions, const float* model) {
+  static D3D11QuadPlaneMeasurement measurePlane(const std::vector<Position>& positions, const float* model,
+                                               std::vector<uint8_t>* selected = nullptr) {
     size_t count = positions.size() / 3;
     std::vector<Triangle> triangles(count);
     std::vector<Edge> edges;
@@ -167,7 +161,7 @@ namespace dxvk {
       for (uint32_t e = 0; e < 3; e++) {
         const auto& x = v[e];
         const auto& y = v[(e + 1) % 3];
-        edges.push_back({ std::min(x, y), std::max(x, y), i, x < y });
+        edges.push_back({ std::min(x, y), std::max(x, y), i });
       }
     }
 
@@ -196,7 +190,11 @@ namespace dxvk {
         uint32_t a = edges[i].triangle;
         uint32_t b = edges[i + 1].triangle;
 
-        if (edges[i].forward != edges[i + 1].forward && dot(triangles[a].normal, triangles[b].normal) >= 0.999999)
+        const auto* vertices = positions.data() + b * 3u;
+        const auto& origin = positions[a * 3u];
+        if (std::all_of(vertices, vertices + 3, [&] (const auto& vertex) {
+              return std::abs(dot(worldDifference(vertex, origin, model), triangles[a].normal)) <= 0.02;
+            }))
           parents[root(b)] = root(a);
       }
 
@@ -243,6 +241,7 @@ namespace dxvk {
     D3D11QuadPlaneMeasurement result;
     result.drawTriangles = uint32_t(count);
     result.worldMeasured = true;
+    size_t best = components.size();
 
     for (size_t i = 0; i < components.size(); i++) {
       const auto& component = components[i];
@@ -264,15 +263,26 @@ namespace dxvk {
       double span = std::sqrt(spanSquared);
 
       if (span > result.span) {
+        best = i;
         result.span = span;
         result.longestEdge = longest;
         result.triangles = component.count;
       }
     }
 
+    if (selected && best != components.size()) {
+      selected->resize(count);
+      for (uint32_t i = 0; i < count; i++)
+        (*selected)[i] = triangles[i].edgeSquared && root(i) == best;
+    }
     return result;
   }
 
+  std::vector<uint8_t> selectQuadPlaneTriangles(const std::vector<Position>& positions, const float* model) {
+    std::vector<uint8_t> selected;
+    measurePlane(positions, model, &selected);
+    return selected;
+  }
 
   std::optional<D3D11QuadPlaneMeasurement> probeQuadPlane(const D3D11QuadPlaneDraw& draw, const float* model) {
     bool worldMeasured = model && std::all_of(model, model + 16, [] (float value) { return std::isfinite(value); })
@@ -295,38 +305,17 @@ namespace dxvk {
 
     std::vector<Position> positions;
     positions.reserve(draw.strip ? size_t(count - 2) * 3 : count);
-    std::array<Position, 2> previous;
-    uint32_t stripLength = 0;
-    uint32_t restart = draw.indexSize == 2 ? 0xffffu : 0xffffffffu;
-    for (uint32_t i = 0; i < count; i++) {
-      int64_t vertex = int64_t(draw.first) + i;
-      if (indices) {
-        uint32_t index = 0;
-        std::memcpy(&index, indices + i * draw.indexSize, draw.indexSize);
-        if (draw.strip && index == restart) {
-          stripLength = 0;
-          continue;
-        }
-        vertex = int64_t(index) + draw.baseVertex;
-      }
-
-      if (vertex < 0 || vertex > UINT32_MAX)
-        return { };
-      uint64_t offset = uint64_t(draw.vertexOffset) + uint64_t(vertex) * draw.stride;
-      auto data = draw.vertices.range(offset, sizeof(Position));
-      if (!data)
-        return { };
-
-      Position position;
-      std::memcpy(position.data(), data, sizeof(position));
-      if (draw.strip) {
-        if (stripLength >= 2)
-          positions.insert(positions.end(), { previous[0], previous[1], position });
-        previous[stripLength++ % 2] = position;
-      } else {
-        positions.push_back(position);
-      }
-    }
+    if (!visitPlaneVertices(draw, indices, [&] (uint32_t vertex) {
+          uint64_t offset = uint64_t(draw.vertexOffset) + uint64_t(vertex) * draw.stride;
+          auto data = draw.vertices.range(offset, sizeof(Position));
+          if (!data)
+            return false;
+          Position position;
+          std::memcpy(position.data(), data, sizeof(position));
+          positions.push_back(position);
+          return true;
+        }))
+      return { };
 
     auto primitive = D3D11QuadPrimitive::None;
     if (possibleQuad && matchesPrimitiveGrid<1>(positions.data(), positions.size(), 1, 2))

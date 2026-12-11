@@ -128,7 +128,7 @@ static void testProfileMoves() {
   plane.worldMeasured = true;
   plane.triangles = plane.drawTriangles = 2;
   plane.geometry = Sha1Hash::compute(3u);
-  D3D11QuadProfile profile = { { Sha1Hash::compute(1u), Sha1Hash::compute(2u) }, plane.geometry, 2, 0, 2, true };
+  D3D11QuadProfile profile = { { Sha1Hash::compute(1u), Sha1Hash::compute(2u) }, plane.geometry, 2, 0, 2, true, 2, true };
   auto write = [&] { return directory.suggestPlane(profile.shaders, plane, profile.slot, profile.byteOffset, error); };
   assert(write());
   assert(directory.read(error) == empty);
@@ -141,7 +141,7 @@ static void testProfileMoves() {
   assert(write() && !std::filesystem::exists(file));
   auto verified = directory.read(error);
   assert(verified && verified->verified == std::vector<D3D11QuadProfile>{ profile });
-  assert(verified->hidden.empty() && verified->hiddenQuads.empty());
+  assert(verified->hidden.empty() && verified->hiddenPlanes.empty());
 
   auto legacy = root / "verifid-target";
   std::filesystem::rename(approved.parent_path(), legacy);
@@ -153,8 +153,8 @@ static void testProfileMoves() {
   assert(directory.read(error) == verified && write() && !std::filesystem::exists(file));
   std::filesystem::rename(legacy / file.filename(), hidden);
   auto debug = directory.read(error);
-  assert(debug && debug->hiddenQuads.size() == 1 && debug->hiddenQuads[0].shaders == profile.shaders
-    && debug->hiddenQuads[0].geometry == profile.geometry && debug->verified.empty());
+  assert(debug && debug->hiddenPlanes.size() == 1 && debug->hiddenPlanes[0].shaders == profile.shaders
+    && debug->hiddenPlanes[0].geometry == profile.geometry && debug->verified.empty());
 
   std::filesystem::rename(hidden, excluded);
   auto untarget = directory.read(error);

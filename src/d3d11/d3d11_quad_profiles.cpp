@@ -89,6 +89,7 @@ namespace dxvk {
 
       std::string_view shape;
       uint32_t triangles = 0;
+      uint32_t planarTriangles = 0;
       std::optional<Sha1Hash> vs, ps, geometry;
       std::optional<std::pair<uint32_t, uint32_t>> model;
       while (!lines.empty()) {
@@ -123,9 +124,11 @@ namespace dxvk {
         else if (field == "# Planar triangles") {
           uint32_t planar, total;
           auto first = take(line, '/');
-          if (parseUint(first, planar) && parseUint(trim(line), total) && planar == total
-           && total <= D3D11QuadPlaneDraw::MaxElements / 3)
+          if (parseUint(first, planar) && parseUint(trim(line), total) && planar && planar <= total
+           && total <= D3D11QuadPlaneDraw::MaxElements) {
             triangles = total;
+            planarTriangles = planar;
+          }
         } else if (field == "# Model transform") {
           auto binding = take(line, ',');
           auto offset = trim(line);
@@ -143,11 +146,13 @@ namespace dxvk {
       if (!vs || !ps || !geometry)
         return;
       bool quad = shape == "Unity Quad";
-      if (role == Role::Hidden && quad)
-        addUnique(profiles.hiddenQuads, { { *vs, *ps }, *geometry });
-      else if (role == Role::Verified && model && triangles
-            && (quad || shape == "Unity Plane" || shape == "generic plane"))
-        addUnique(profiles.verified, { { *vs, *ps }, *geometry, model->first, model->second, triangles, quad });
+      if (!quad && !shape.empty() && shape != "Unity Plane" && shape != "generic plane")
+        return;
+      if (role == Role::Hidden && (triangles || quad))
+        addUnique(profiles.hiddenPlanes, { { *vs, *ps }, *geometry, triangles ? triangles : 2u, quad });
+      else if (role == Role::Verified && triangles)
+        addUnique(profiles.verified, { { *vs, *ps }, *geometry, model ? model->first : 0u, model ? model->second : 0u,
+          triangles, quad, planarTriangles, bool(model) });
     }
 
     bool isProfileDirectory(const std::filesystem::path& path) {
@@ -180,11 +185,12 @@ namespace dxvk {
   bool D3D11QuadProfile::operator==(const D3D11QuadProfile& other) const {
     return shaders == other.shaders && geometry == other.geometry
         && slot == other.slot && byteOffset == other.byteOffset
-        && triangles == other.triangles && quad == other.quad;
+        && triangles == other.triangles && quad == other.quad
+        && planarTriangles == other.planarTriangles && hasModel == other.hasModel;
   }
 
   bool D3D11QuadLiveProfiles::operator==(const D3D11QuadLiveProfiles& other) const {
-    return verified == other.verified && hidden == other.hidden && hiddenQuads == other.hiddenQuads;
+    return verified == other.verified && hidden == other.hidden && hiddenPlanes == other.hiddenPlanes;
   }
 
   bool parseQuadPair(std::string_view text, D3D11QuadPair& pair) {

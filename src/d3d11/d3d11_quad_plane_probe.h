@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
+#include <vector>
 
 #include "../util/sha1/sha1_util.h"
 
@@ -38,10 +40,40 @@ namespace dxvk {
     bool primitivesOnly = false;
   };
 
+  // Use the same triangle order for reports, hiding and replacement.
+  template<typename Visit>
+  bool visitPlaneVertices(const D3D11QuadPlaneDraw& draw, const uint8_t* indices, Visit visit) {
+    uint32_t count = draw.strip ? draw.count : draw.count - draw.count % 3;
+    uint32_t restart = draw.indexSize == 2 ? 0xffffu : 0xffffffffu;
+    std::array<uint32_t, 2> previous;
+    uint32_t stripLength = 0;
+    for (uint32_t i = 0; i < count; i++) {
+      int64_t vertex = int64_t(draw.first) + i;
+      if (indices) {
+        uint32_t index = 0;
+        std::memcpy(&index, indices + i * draw.indexSize, draw.indexSize);
+        if (draw.strip && index == restart) {
+          stripLength = 0;
+          continue;
+        }
+        vertex = int64_t(index) + draw.baseVertex;
+      }
+      if (vertex < 0 || vertex > UINT32_MAX)
+        return false;
+      if (draw.strip) {
+        if (stripLength >= 2 && (!visit(previous[0]) || !visit(previous[1]) || !visit(uint32_t(vertex))))
+          return false;
+        previous[stripLength++ % 2] = uint32_t(vertex);
+      } else if (!visit(uint32_t(vertex))) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   enum class D3D11QuadPrimitive { None, Quad, Plane };
 
   const char* quadPrimitiveName(D3D11QuadPrimitive primitive);
-  bool matchesQuadReport(const std::array<float, 3>* positions, const Sha1Hash& geometry);
 
   struct D3D11QuadPlaneMeasurement {
     Sha1Hash geometry;
@@ -65,5 +97,6 @@ namespace dxvk {
   };
 
   std::optional<D3D11QuadPlaneMeasurement> probeQuadPlane(const D3D11QuadPlaneDraw& draw, const float* model);
+  std::vector<uint8_t> selectQuadPlaneTriangles(const std::vector<std::array<float, 3>>& positions, const float* model);
 
 }

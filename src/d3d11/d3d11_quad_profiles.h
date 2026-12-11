@@ -21,23 +21,28 @@ namespace dxvk {
     uint32_t byteOffset = 0;
     uint32_t triangles = 0;
     bool quad = false;
+    uint32_t planarTriangles = 0;
+    bool hasModel = true;
 
     bool operator==(const D3D11QuadProfile& other) const;
   };
 
   struct D3D11QuadLiveProfiles {
-    struct HiddenQuad {
+    struct HiddenPlane {
       D3D11QuadPair shaders;
       Sha1Hash geometry;
+      uint32_t triangles;
+      bool quad;
 
-      bool operator==(const HiddenQuad& other) const {
-        return shaders == other.shaders && geometry == other.geometry;
+      bool operator==(const HiddenPlane& other) const {
+        return shaders == other.shaders && geometry == other.geometry
+            && triangles == other.triangles && quad == other.quad;
       }
     };
 
     std::vector<D3D11QuadProfile> verified;
     std::vector<D3D11QuadPair> hidden;
-    std::vector<HiddenQuad> hiddenQuads;
+    std::vector<HiddenPlane> hiddenPlanes;
 
     bool operator==(const D3D11QuadLiveProfiles& other) const;
   };

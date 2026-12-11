@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "../dxvk/dxvk_context.h"
+#include "../util/sha1/sha1.h"
 #include "../util/util_env.h"
 #include "d3d11_context_state.h"
 #include "d3d11_device.h"
@@ -255,46 +256,53 @@ namespace dxvk {
       const auto& draw = entry.source.draw;
       const uint8_t* indices = nullptr;
       if (draw.indexSize) {
+        uint32_t count = draw.strip ? draw.count : draw.count - draw.count % 3;
         indices = draw.indices.range(uint64_t(draw.indexOffset) + uint64_t(draw.first) * draw.indexSize,
-                                     size_t(draw.count) * draw.indexSize);
+                                     size_t(count) * draw.indexSize);
         if (!indices)
           return false;
       }
 
-      geometry.positions.resize(draw.count);
-      geometry.vertices.resize(size_t(draw.count) * draw.stride);
-      for (uint32_t i = 0; i < draw.count; i++) {
-        int64_t vertex = int64_t(draw.first) + i;
-        if (indices) {
-          uint32_t index = 0;
-          std::memcpy(&index, indices + i * draw.indexSize, draw.indexSize);
-          vertex = int64_t(index) + draw.baseVertex;
-        }
-        if (vertex < 0 || vertex > UINT32_MAX)
-          return false;
-        uint64_t offset = uint64_t(draw.vertexOffset) + uint64_t(vertex) * draw.stride;
-        auto output = geometry.vertices.data() + size_t(i) * draw.stride;
-        for (const auto& field : geometry.fields) {
-          auto data = draw.vertices.range(offset + field.offset, field.size);
-          if (!data)
-            return false;
-          std::memcpy(output + field.offset, data, field.size);
-        }
-        std::memcpy(geometry.positions[i].data(), output + entry.quad.attributes[0].offset, 3 * sizeof(float));
-        if (entry.key->fields.requireUnitW) {
-          float w;
-          std::memcpy(&w, output + entry.quad.attributes[0].offset + 3 * sizeof(float), sizeof(w));
-          if (w != 1.0f)
-            return false;
-        }
-      }
+      if (!visitPlaneVertices(draw, indices, [&] (uint32_t vertex) {
+            uint64_t offset = uint64_t(draw.vertexOffset) + uint64_t(vertex) * draw.stride;
+            size_t start = geometry.vertices.size();
+            geometry.vertices.resize(start + draw.stride);
+            auto output = geometry.vertices.data() + start;
+            for (const auto& field : geometry.fields) {
+              auto data = draw.vertices.range(offset + field.offset, field.size);
+              if (!data)
+                return false;
+              std::memcpy(output + field.offset, data, field.size);
+            }
+            auto position = output + entry.quad.attributes[0].offset;
+            if (entry.key->fields.requireUnitW) {
+              float w;
+              std::memcpy(&w, position + 3 * sizeof(float), sizeof(w));
+              if (w != 1.0f)
+                return false;
+            }
+            std::array<float, 3> xyz;
+            std::memcpy(xyz.data(), position, sizeof(xyz));
+            geometry.positions.push_back(xyz);
+            return true;
+          }))
+        return false;
 
       auto hash = Sha1Hash::compute(geometry.positions.data(), geometry.positions.size() * sizeof(geometry.positions[0]));
       const auto& reports = entry.source.profiles->verified;
-      return std::any_of(reports.begin(), reports.end(), [&] (const auto& report) {
-        return report.shaders == entry.key->shaders && report.geometry == hash && report.triangles == draw.count / 3
-            && report.slot == entry.source.slot && report.byteOffset == entry.source.byteOffset;
+      auto report = std::find_if(reports.begin(), reports.end(), [&] (const auto& approval) {
+        return approval.shaders == entry.key->shaders && approval.geometry == hash
+            && approval.triangles == geometry.positions.size() / 3 && (!approval.hasModel
+             || (approval.slot == entry.source.slot && approval.byteOffset == entry.source.byteOffset));
       });
+      if (report == reports.end())
+        return false;
+      if (report->planarTriangles != report->triangles) {
+        geometry.selectedTriangles = selectQuadPlaneTriangles(geometry.positions, entry.view.model.data());
+        if (geometry.selectedTriangles.empty())
+          return false;
+      }
+      return true;
     }
 
     void loadQuad(const Quad& quad, D3D11QuadDistanceGeometry& geometry) const {
@@ -1104,7 +1112,11 @@ namespace dxvk {
           m_reportedDistanceSkips.clear();
         }
         m_liveProfiles = std::move(profiles);
-        m_reportedHiddenQuad = false;
+        m_hiddenDrawCounts.clear();
+        for (const auto& report : m_liveProfiles->hiddenPlanes)
+          m_hiddenDrawCounts.push_back(report.triangles);
+        std::sort(m_hiddenDrawCounts.begin(), m_hiddenDrawCounts.end());
+        m_reportedHiddenPlane = false;
       }
     }
   }
@@ -1147,6 +1159,80 @@ namespace dxvk {
   }
 
 
+  bool D3D11QuadSubdivision::hidePlaneDraw(const D3D11QuadPlaneDraw& draw, const D3D11Buffer& vb,
+          const D3D11Buffer* ib, const D3D11QuadPair& shaders) {
+    const auto& reports = m_liveProfiles->hiddenPlanes;
+    auto eligible = [&] (const auto& report) {
+      return report.shaders == shaders && (draw.strip ? report.triangles <= draw.count - 2
+                                                        : report.triangles == draw.count / 3);
+    };
+    if (std::none_of(reports.begin(), reports.end(), eligible))
+      return false;
+
+    auto pack = [] (uint32_t a, uint32_t b) { return (uint64_t(a) << 32) | b; };
+    std::array<uint64_t, 12> key = { vb.GetCookie(), vb.m_quadRevision.load(std::memory_order_relaxed),
+      ib ? ib->GetCookie() : 0, ib ? ib->m_quadRevision.load(std::memory_order_relaxed) : 0,
+      pack(draw.first, draw.count), pack(uint32_t(draw.baseVertex), draw.indexOffset),
+      pack(draw.vertexOffset, draw.stride), pack(draw.indexSize, draw.strip), m_liveProfileRevision,
+      pack(shaders[0].dword(0), shaders[1].dword(0)), m_bufferEpoch.load(std::memory_order_relaxed),
+      pack(shaders[0].dword(1), shaders[1].dword(1)) };
+
+    if (vb.m_quadDataExternal.load(std::memory_order_relaxed)
+     || (ib && ib->m_quadDataExternal.load(std::memory_order_relaxed)))
+      return false;
+
+    uint64_t hash = 0;
+    for (auto part : key)
+      hash = (hash * 1099511628211ull) ^ (part ^ (part >> 32));
+    auto& cached = m_hiddenDraws[hash % m_hiddenDraws.size()];
+    if (cached.key == key && cached.shaders == shaders)
+      return cached.hide;
+
+    auto range = [&] (const D3D11Buffer& buffer) {
+      auto known = bufferData(buffer, buffer.m_quadKnownBegin, 1);
+      if (known.data)
+        return BufferData { known.data, buffer.m_quadKnownEnd, buffer.m_quadKnownBegin };
+      return mappedBufferData(buffer);
+    };
+
+    const uint8_t* indices = nullptr;
+    if (ib) {
+      auto data = range(*ib);
+      uint64_t start = uint64_t(draw.indexOffset) + uint64_t(draw.first) * draw.indexSize;
+      uint32_t count = draw.strip ? draw.count : draw.count - draw.count % 3;
+      if (!data.data || !data.contains(start, size_t(count) * draw.indexSize))
+        return false;
+      indices = data.data + (start - data.first);
+    }
+    auto data = range(vb);
+    if (!data.data)
+      return false;
+
+    SHA1_CTX context;
+    SHA1Init(&context);
+    uint32_t vertices = 0;
+    if (!visitPlaneVertices(draw, indices, [&] (uint32_t vertex) {
+          constexpr size_t PositionBytes = 3 * sizeof(float);
+          uint64_t offset = uint64_t(draw.vertexOffset) + uint64_t(vertex) * draw.stride;
+          if (!data.contains(offset, PositionBytes))
+            return false;
+          SHA1Update(&context, data.data + (offset - data.first), PositionBytes);
+          ++vertices;
+          return true;
+        }))
+      return false;
+
+    Sha1Digest digest;
+    SHA1Final(digest.data(), &context);
+    Sha1Hash geometry(digest);
+    bool hide = std::any_of(reports.begin(), reports.end(), [&] (const auto& report) {
+      return report.shaders == shaders && report.triangles == vertices / 3 && report.geometry == geometry;
+    });
+    cached = { key, shaders, hide };
+    return hide;
+  }
+
+
   bool D3D11QuadSubdivision::inspectPlane(const D3D11ContextState& state,
           const VkDrawIndexedIndirectCommand& draw, bool indexed, bool statisticsActive) {
     const auto& ia = state.ia;
@@ -1154,8 +1240,7 @@ namespace dxvk {
     bool primitive = ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
       && (draw.indexCount == D3D11QuadPlaneDraw::UnityQuadElements
        || draw.indexCount == D3D11QuadPlaneDraw::UnityPlaneElements);
-    if ((!primitive && !m_analyzeFull)
-     || (!strip && ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+    if ((!strip && ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
      || draw.indexCount < 3 || draw.indexCount > D3D11QuadPlaneDraw::MaxElements
      || !draw.instanceCount || !state.vs || !state.ps || state.hs || state.ds || state.gs
      || state.instances[D3D11ShaderType::eVertex].instanceCount)
@@ -1166,20 +1251,15 @@ namespace dxvk {
       return false;
 
     bool unitQuad = primitive && draw.indexCount == D3D11QuadPlaneDraw::UnityQuadElements;
-    if (unitQuad)
-      refreshLiveProfiles();
-    bool checkHidden = unitQuad && m_liveProfiles && !m_liveProfiles->hiddenQuads.empty();
+    refreshLiveProfiles();
+    bool checkHidden = m_liveProfiles && !m_hiddenDrawCounts.empty()
+      && (strip || std::binary_search(m_hiddenDrawCounts.begin(), m_hiddenDrawCounts.end(), draw.indexCount / 3));
+    if (!checkHidden && !primitive && !m_analyzeFull)
+      return false;
 
     const auto& transform = state.vs->quadTransform;
     const auto* model = transform ? &static_cast<const D3D11QuadModel&>(*transform)
       : state.vs->quadPlaneModel ? &*state.vs->quadPlaneModel : nullptr;
-    if (!model && !primitive) {
-      ++m_planeMissingTransform;
-      if (m_planeMissingTransform == 1 || !(m_planeMissingTransform % 131072))
-        Logger::info(str::format("D3D11 plane analysis: draws without recognized transform ", m_planeMissingTransform));
-      return false;
-    }
-
     auto now = std::chrono::steady_clock::now();
     auto& nextSample = primitive ? m_nextPrimitiveSample[unitQuad ? 0 : 1] : m_nextPlaneSample;
     if (!checkHidden && now < nextSample)
@@ -1218,21 +1298,22 @@ namespace dxvk {
      && (!state.rs.state || state.rs.state->Desc().FillMode == D3D11_FILL_SOLID)
      && std::none_of(state.so.targets.begin(), state.so.targets.end(), [] (const auto& target) { return target.buffer != nullptr; })) {
       D3D11QuadPair shaders = { state.vs->quadDigest, state.ps->quadDigest };
-      const auto& hidden = m_liveProfiles->hiddenQuads;
-      auto match = std::find_if(hidden.begin(), hidden.end(), [&] (const auto& quad) { return quad.shaders == shaders; });
-      if (match != hidden.end()) {
-        std::array<std::array<float, 3>, D3D11QuadPlaneDraw::UnityQuadElements> positions;
-        if (readPrimitivePositions(*vb.buffer.ptr(), indexed ? ib.buffer.ptr() : nullptr, sample, positions.data())
-         && std::any_of(match, hidden.end(), [&] (const auto& quad) {
-              return quad.shaders == shaders && matchesQuadReport(positions.data(), quad.geometry);
-            })) {
-          if (!m_reportedHiddenQuad) {
-            Logger::info(str::format("D3D11 quad analysis: hid Unity Quad, VS ", shaders[0].toString(), ", PS ", shaders[1].toString()));
-            m_reportedHiddenQuad = true;
-          }
-          return true;
+      if (hidePlaneDraw(sample, *vb.buffer.ptr(), indexed ? ib.buffer.ptr() : nullptr, shaders)) {
+        if (!m_reportedHiddenPlane) {
+          Logger::info(str::format("D3D11 quad analysis: hid plane report, VS ", shaders[0].toString(), ", PS ", shaders[1].toString()));
+          m_reportedHiddenPlane = true;
         }
+        return true;
       }
+    }
+
+    if (!primitive && !m_analyzeFull)
+      return false;
+    if (!model && !primitive) {
+      ++m_planeMissingTransform;
+      if (m_planeMissingTransform == 1 || !(m_planeMissingTransform % 131072))
+        Logger::info(str::format("D3D11 plane analysis: draws without recognized transform ", m_planeMissingTransform));
+      return false;
     }
 
     if (now < nextSample)
@@ -1331,13 +1412,16 @@ namespace dxvk {
   D3D11QuadSubdivision::DrawResult D3D11QuadSubdivision::prepareDraw(
           D3D11Device& device, const D3D11ContextState& state,
           const VkDrawIndexedIndirectCommand& draw, bool statisticsActive, bool indexed) {
-    bool sixPositions = draw.indexCount == 6;
+    bool strip = state.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    bool sixPositions = !strip && draw.indexCount == 6;
     if (!sixPositions) {
-      if (!m_distance || draw.indexCount < 3 || draw.indexCount % 3
+      if (!m_distance || draw.indexCount < 3
        || draw.indexCount > D3D11QuadPlaneDraw::MaxElements)
         return { };
       refreshLiveProfiles();
-      if (!std::binary_search(m_planarDrawCounts.begin(), m_planarDrawCounts.end(), draw.indexCount))
+      bool candidate = strip ? !m_planarDrawCounts.empty()
+        : std::binary_search(m_planarDrawCounts.begin(), m_planarDrawCounts.end(), draw.indexCount - draw.indexCount % 3);
+      if (!candidate)
         return { };
     }
 
@@ -1352,7 +1436,8 @@ namespace dxvk {
     refreshLiveProfiles();
 
     auto sameDraw = [&] (const Profile& report) {
-      return report.shaders == pair && report.triangles == draw.indexCount / 3;
+      return report.shaders == pair && (strip ? report.triangles <= draw.indexCount - 2
+                                              : report.triangles == draw.indexCount / 3);
     };
     bool reviewed = m_liveProfiles
       && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), sameDraw);
@@ -1382,7 +1467,7 @@ namespace dxvk {
       return unsupported(&Counters::instanced, "unsupported instance count or base instance");
 
     const auto& ia = state.ia;
-    if (ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+    if ((!strip && ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
      || state.hs || state.ds || state.gs || statisticsActive || state.om.minUav < state.om.maxUav
      || state.instances[D3D11ShaderType::eVertex].instanceCount
      || state.instances[D3D11ShaderType::ePixel].instanceCount
@@ -1402,7 +1487,8 @@ namespace dxvk {
     const auto& transform = state.vs->quadTransform;
     auto matchesDraw = [&] (const Profile& report) {
       return transform && sameDraw(report)
-          && transform->model.slot == report.slot && transform->model.firstRegister * 16u == report.byteOffset;
+          && (!report.hasModel || (transform->model.slot == report.slot
+                                && transform->model.firstRegister * 16u == report.byteOffset));
     };
     bool approved = !hide && reviewed
       && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), matchesDraw);
@@ -1646,6 +1732,7 @@ namespace dxvk {
         if (indexed)
           source.indices = snapshot(*ib.buffer.ptr());
         source.count = draw.indexCount;
+        source.strip = strip;
         source.first = draw.firstIndex;
         source.baseVertex = draw.vertexOffset;
         source.vertexOffset = vb.offset;
@@ -1655,7 +1742,7 @@ namespace dxvk {
         DistanceWorker::PlanarKey key = { { vb.buffer->GetCookie(), vb.buffer->m_quadRevision.load(std::memory_order_relaxed),
           indexed ? ib.buffer->GetCookie() : 0, indexed ? ib.buffer->m_quadRevision.load(std::memory_order_relaxed) : 0,
           draw.firstIndex, draw.indexCount, uint32_t(draw.vertexOffset), vb.offset,
-          (uint64_t(indexSize) << 32) | source.indexOffset, m_liveProfileRevision }, pair, fields };
+          (uint64_t(indexSize | (strip ? 8u : 0u)) << 32) | source.indexOffset, m_liveProfileRevision }, pair, fields };
         DistanceWorker::PlanarSource job = { std::move(source), m_liveProfiles, model.slot, modelOffset };
         if (job.draw.vertices.bytes && (!indexed || job.draw.indices.bytes)) {
           mesh = m_distance->get(device.GetDXVKDevice(), quad, *view, evaluated, key, std::move(job));

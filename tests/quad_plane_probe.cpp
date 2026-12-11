@@ -26,8 +26,9 @@ static auto checkTiledPlane() {
   std::vector<Point> vertices;
   for (unsigned i = 0; i < 16; i++) {
     float left = float(i * 20), right = left + 20;
+    // Adjacent triangles with opposite winding still belong to one plane.
     vertices.insert(vertices.end(), { Point{left,0,0}, Point{right,0,0}, Point{left,0,20},
-                                    Point{right,0,0}, Point{right,0,20}, Point{left,0,20} });
+                                    Point{right,0,0}, Point{left,0,20}, Point{right,0,20} });
   }
   vertices.insert(vertices.end(), { Point{0,10,0}, Point{1,11,0}, Point{0,10,1} });
 
@@ -112,9 +113,9 @@ static void checkUnityPrimitives() {
   assert(quad->longestSide == 1);
   std::array<Point, 6> corners = { Point{-.5f,-.5f,0}, Point{.5f,-.5f,0}, Point{-.5f,.5f,0},
                                    Point{-.5f,.5f,0}, Point{.5f,-.5f,0}, Point{.5f,.5f,0} };
-  assert(matchesQuadReport(corners.data(), quad->geometry));
+  assert(Sha1Hash::compute(corners) == quad->geometry);
   std::swap(corners[0], corners[1]);
-  assert(!matchesQuadReport(corners.data(), quad->geometry));
+  assert(Sha1Hash::compute(corners) != quad->geometry);
   draw.vertices = snapshot(std::vector<Point>{ {-.5f,0,-.5f}, {.5f,0,-.5f}, {-.5f,0,.5f}, {.5f,0,.5f} });
   assert(!probeQuadPlane(draw, nullptr));
 }
@@ -135,8 +136,15 @@ static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
   }
   std::filesystem::rename(file, root / "verified-target" / file.filename());
   auto live = profiles.read(error);
-  assert(live && live->verified.empty());
+  assert(live && live->verified.size() == 1 && live->verified[0].planarTriangles == 32
+    && live->verified[0].triangles == 33);
   assert(profiles.suggestPlane(shaders, plane, 2, 0, error) && !std::filesystem::exists(file));
+  auto mixed = root / "verified-target" / file.filename();
+  std::filesystem::rename(mixed, root / "debug-hide" / file.filename());
+  live = profiles.read(error);
+  assert(live && live->verified.empty() && live->hiddenPlanes.size() == 1
+    && live->hiddenPlanes[0].triangles == 33 && !live->hiddenPlanes[0].quad);
+  std::filesystem::rename(root / "debug-hide" / file.filename(), mixed);
 
   auto full = plane;
   full.drawTriangles = full.triangles;
@@ -156,15 +164,30 @@ static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
            << "\n# PS SHA-1: " << shaders[1].toString() << "\n# Geometry SHA-1: " << plane.geometry.toString() << '\n';
   }
   live = profiles.read(error);
-  assert(live && live->hiddenQuads.empty());
+  assert(live && live->hiddenPlanes.empty());
   auto hidden = root / "debug-hide" / quadFile.filename();
   std::filesystem::rename(quadFile, hidden);
   live = profiles.read(error);
-  assert(live && live->hiddenQuads.size() == 1 && live->hiddenQuads[0].shaders == shaders
-    && live->hiddenQuads[0].geometry == plane.geometry);
-  assert(profiles.read(error, true)->hiddenQuads.empty());
+  assert(live && live->hiddenPlanes.size() == 1 && live->hiddenPlanes[0].shaders == shaders
+    && live->hiddenPlanes[0].geometry == plane.geometry);
+  assert(profiles.read(error, true)->hiddenPlanes.empty());
   std::filesystem::rename(hidden, root / "verified-untarget" / hidden.filename());
-  assert(profiles.read(error)->hiddenQuads.empty());
+  assert(profiles.read(error)->hiddenPlanes.empty());
+
+  auto unityPlane = full;
+  unityPlane.primitive = D3D11QuadPrimitive::Plane;
+  unityPlane.geometry = Sha1Hash::compute(4u);
+  unityPlane.worldMeasured = false;
+  unityPlane.triangles = unityPlane.drawTriangles = 200;
+  assert(profiles.suggestPlane(shaders, unityPlane, 0, 0, error));
+  auto unity = std::filesystem::directory_iterator(root / "suggestion")->path();
+  auto approved = root / "verifid-target";
+  std::filesystem::create_directory(approved);
+  std::filesystem::rename(unity, approved / unity.filename());
+  live = profiles.read(error);
+  assert(live && std::any_of(live->verified.begin(), live->verified.end(), [] (const auto& item) {
+    return item.triangles == 200 && !item.hasModel;
+  }));
 
   std::filesystem::remove_all(root);
 }
