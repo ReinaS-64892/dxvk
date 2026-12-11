@@ -203,6 +203,7 @@ namespace dxvk {
     uint64_t m_primitiveAttempts = 0;
     uint64_t m_primitiveMissingGeometry = 0;
     std::chrono::steady_clock::time_point m_nextPlaneSample = { };
+    std::chrono::steady_clock::time_point m_nextLocalPlaneSample = { };
     std::array<std::chrono::steady_clock::time_point, 2> m_nextPrimitiveSample = { };
 
     std::shared_ptr<uint8_t[]> allocateSnapshot(size_t bytes);
@@ -231,7 +232,7 @@ namespace dxvk {
                          BufferData indices, uint32_t indexOffset,
                          uint32_t indexSize, const VkDrawIndexedIndirectCommand& draw, bool distance = false);
 
-    static double worldScale(const float (&matrix)[16]);
+    static double worldScale(const std::array<float, 16>& matrix);
 
     Mesh getMesh(D3D11Device& device, const Quad& quad, uint32_t subdivisions);
 

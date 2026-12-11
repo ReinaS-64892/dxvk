@@ -828,7 +828,7 @@ namespace dxvk {
         ", unavailable or unmatched ", m_unavailablePlanes, ", primitive matches ", m_primitiveMatches,
         ", suggestions ", m_reportedPlanes.size()));
 
-    if (!plane || (!primitive && plane->span < 100.0) || m_directoryError)
+    if (!plane || (!primitive && (plane->worldMeasured ? plane->span < 100.0 : !plane->triangles)) || m_directoryError)
       return;
 
     auto vs = job.shaders[0].toString();
@@ -856,8 +856,9 @@ namespace dxvk {
     }
 
     Logger::info(str::format("D3D11 plane analysis: suggestion, VS ", vs, ", PS ", ps,
-      ", geometry ", geometry, ", b", job.slot, " byte ", job.byteOffset,
-      ", span ", plane->span, " m, longest edge ", plane->longestEdge, " m, planar triangles ", plane->triangles,
+      ", geometry ", geometry, plane->worldMeasured ? str::format(", b", job.slot, " byte ", job.byteOffset) : ", local coordinates",
+      ", span ", plane->span, plane->worldMeasured ? " m, longest edge " : " local units, longest edge ",
+      plane->longestEdge, plane->worldMeasured ? " m, planar triangles " : " local units, planar triangles ", plane->triangles,
       " / ", plane->drawTriangles));
   }
 

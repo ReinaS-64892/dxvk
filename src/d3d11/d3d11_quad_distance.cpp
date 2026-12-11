@@ -157,6 +157,10 @@ namespace dxvk {
     return view;
   }
 
+  D3D11QuadDistanceView localQuadDistanceView() {
+    return { { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }, { }, 0.0, true };
+  }
+
 
   bool subdivideQuadByDistance(
           const D3D11QuadDistanceGeometry& geometry, const D3D11QuadDistanceView& view,
@@ -169,6 +173,38 @@ namespace dxvk {
     size_t count = geometry.positions.size() / 3;
     if (!geometry.selectedTriangles.empty() && geometry.selectedTriangles.size() != count)
       return false;
+    auto selected = [&] (size_t i) {
+      return geometry.selectedTriangles.empty() || geometry.selectedTriangles[i];
+    };
+
+    double localLimitSquared = 0;
+    if (view.local) {
+      Point lower = { INFINITY, INFINITY, INFINITY };
+      Point upper = { -INFINITY, -INFINITY, -INFINITY };
+      for (size_t i = 0; i < count; i++) {
+        if (!selected(i))
+          continue;
+        for (uint32_t j = 0; j < 3; j++) {
+          const auto& a = geometry.positions[3 * i + j];
+          const auto& b = geometry.positions[3 * i + (j + 1) % 3];
+          for (size_t axis = 0; axis < 3; axis++) {
+            lower[axis] = std::min(lower[axis], double(a[axis]));
+            upper[axis] = std::max(upper[axis], double(a[axis]));
+          }
+          Point edge = { double(a[0]) - b[0], double(a[1]) - b[1], double(a[2]) - b[2] };
+          localLimitSquared = std::max(localLimitSquared, dot(edge, edge));
+        }
+      }
+      // Use eight segments along the longest source edge when metres and eye position are unknown.
+      localLimitSquared /= 64.0;
+      if (geometry.manualWorldSize > 0.0) {
+        double target = geometry.manualSplitSize > 0.0 ? geometry.manualSplitSize : 10.0;
+        double localLimit = length(subtract(upper, lower)) * (target / geometry.manualWorldSize);
+        localLimitSquared = localLimit * localLimit;
+      }
+      if (!localLimitSquared)
+        return false;
+    }
     bool subdivided = false;
     constexpr size_t PartBytes = 4u << 20;
     const size_t TriangleBytes = 3 * (geometry.stride + sizeof(uint32_t));
@@ -198,12 +234,13 @@ namespace dxvk {
         stack.pop_back();
         uint32_t longest = 3;
         double longestSquared = 0.0;
-        for (uint32_t j = 0; j < 3 && (geometry.selectedTriangles.empty() || geometry.selectedTriangles[i]); j++) {
+        for (uint32_t j = 0; j < 3 && selected(i); j++) {
           const auto& a = triangle[j].world;
           const auto& b = triangle[(j + 1) % 3].world;
           auto delta = subtract(b, a);
           double squared = dot(delta, delta);
-          if (squared > longestSquared && needsSplit(a, b, view.eyeRadius)) {
+          if (squared > longestSquared
+           && (view.local ? squared > localLimitSquared : needsSplit(a, b, view.eyeRadius))) {
             longest = j;
             longestSquared = squared;
           }

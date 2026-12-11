@@ -132,12 +132,19 @@ namespace dxvk {
 
   static D3D11QuadPlaneMeasurement measurePlane(const std::vector<Position>& positions, const float* model,
                                                std::vector<uint8_t>* selected = nullptr) {
+    bool worldMeasured = model != nullptr;
+    constexpr float LocalTransform[] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    if (!model)
+      model = LocalTransform;
     size_t count = positions.size() / 3;
     std::vector<Triangle> triangles(count);
     std::vector<Edge> edges;
     std::vector<uint32_t> parents(count);
     std::iota(parents.begin(), parents.end(), 0u);
     edges.reserve(count * 3);
+    auto tolerance = [&] (double edgeSquared) {
+      return worldMeasured ? 0.02 : std::sqrt(edgeSquared) * 0.00001;
+    };
 
     for (uint32_t i = 0; i < count; i++) {
       const auto* v = &positions[i * 3];
@@ -192,8 +199,9 @@ namespace dxvk {
 
         const auto* vertices = positions.data() + b * 3u;
         const auto& origin = positions[a * 3u];
+        double epsilon = tolerance(std::min(triangles[a].edgeSquared, triangles[b].edgeSquared));
         if (std::all_of(vertices, vertices + 3, [&] (const auto& vertex) {
-              return std::abs(dot(worldDifference(vertex, origin, model), triangles[a].normal)) <= 0.02;
+              return std::abs(dot(worldDifference(vertex, origin, model), triangles[a].normal)) <= epsilon;
             }))
           parents[root(b)] = root(a);
       }
@@ -220,7 +228,7 @@ namespace dxvk {
       for (size_t v = 0; v < 3; v++) {
         Point point = worldDifference(positions[i * 3 + v], origin, model);
         double depth = dot(point, basis.normal);
-        component.planar &= std::abs(depth) <= 0.02;
+        component.planar &= std::abs(depth) <= tolerance(basis.edgeSquared);
         Point coordinates = { dot(point, basis.axis), dot(point, perpendicular), depth };
 
         for (size_t axis = 0; axis < coordinates.size(); axis++) {
@@ -240,12 +248,12 @@ namespace dxvk {
 
     D3D11QuadPlaneMeasurement result;
     result.drawTriangles = uint32_t(count);
-    result.worldMeasured = true;
+    result.worldMeasured = worldMeasured;
     size_t best = components.size();
 
     for (size_t i = 0; i < components.size(); i++) {
       const auto& component = components[i];
-      if (!component.planar || !component.count)
+      if (!component.planar || !component.count || (!worldMeasured && count > 1 && component.count == 1))
         continue;
 
       double spanSquared = component.edgeSquared;
@@ -289,7 +297,7 @@ namespace dxvk {
       && model[3] == 0 && model[7] == 0 && model[11] == 0 && model[15] == 1;
     bool possibleQuad = !draw.strip && draw.count == D3D11QuadPlaneDraw::UnityQuadElements;
     bool possiblePlane = !draw.strip && draw.count == D3D11QuadPlaneDraw::UnityPlaneElements;
-    if ((!worldMeasured && !possibleQuad && !possiblePlane) || !draw.stride
+    if (!draw.stride
      || draw.count < 3 || draw.count > D3D11QuadPlaneDraw::MaxElements
      || (draw.indexSize && draw.indexSize != 2 && draw.indexSize != 4))
       return { };
@@ -322,12 +330,12 @@ namespace dxvk {
       primitive = D3D11QuadPrimitive::Quad;
     if (possiblePlane && matchesPrimitiveGrid<10>(positions.data(), positions.size(), 2, 1))
       primitive = D3D11QuadPrimitive::Plane;
-    if ((!worldMeasured || draw.primitivesOnly) && primitive == D3D11QuadPrimitive::None)
+    if (draw.primitivesOnly && primitive == D3D11QuadPrimitive::None)
       return { };
 
     D3D11QuadPlaneMeasurement result;
-    if (worldMeasured && primitive == D3D11QuadPrimitive::None)
-      result = measurePlane(positions, model);
+    if (primitive == D3D11QuadPrimitive::None)
+      result = measurePlane(positions, worldMeasured ? model : nullptr);
     if (primitive != D3D11QuadPrimitive::None) {
       result.primitive = primitive;
       result.worldMeasured = worldMeasured;
@@ -354,7 +362,7 @@ namespace dxvk {
       }
     }
 
-    if (primitive != D3D11QuadPrimitive::None || result.span >= 100.0)
+    if (primitive != D3D11QuadPrimitive::None || (worldMeasured ? result.span >= 100.0 : result.triangles != 0))
       result.geometry = Sha1Hash::compute(positions.data(), positions.size() * sizeof(positions[0]));
 
     return result;

@@ -14,13 +14,15 @@ namespace dxvk {
     std::array<float, 16> model;
     D3D11QuadDistancePoint eye;
     double eyeRadius = 0.0;
+    bool local = false;
 
     bool operator==(const D3D11QuadDistanceView& other) const {
-      return model == other.model && eye == other.eye && eyeRadius == other.eyeRadius;
+      return model == other.model && eye == other.eye && eyeRadius == other.eyeRadius && local == other.local;
     }
   };
 
   std::optional<D3D11QuadDistanceView> readQuadDistanceView(const float* model, const float* projection);
+  D3D11QuadDistanceView localQuadDistanceView();
 
   struct D3D11QuadDistanceGeometry {
     struct Field {
@@ -38,6 +40,8 @@ namespace dxvk {
     std::vector<uint8_t> vertices;
     std::vector<Field> fields;
     std::vector<uint8_t> selectedTriangles;
+    double manualWorldSize = 0.0;
+    double manualSplitSize = 0.0;
     uint32_t stride = 0;
   };
 

@@ -79,6 +79,31 @@ static void testSharedDiagonal() {
     assert(edge.second == 2);
 }
 
+static void testManualLocalSize() {
+  D3D11QuadDistanceGeometry geometry;
+  geometry.positions = { Point{0,0,0}, Point{2,0,0}, Point{0,0,2} };
+  geometry.stride = sizeof(Point);
+  geometry.fields = { { 0, sizeof(Point), true } };
+  geometry.vertices.resize(geometry.positions.size() * sizeof(Point));
+  std::memcpy(geometry.vertices.data(), geometry.positions.data(), geometry.vertices.size());
+
+  auto triangleCount = [&] (double worldSize, double splitSize) {
+    geometry.manualWorldSize = worldSize;
+    geometry.manualSplitSize = splitSize;
+    size_t count = 0;
+    assert(subdivideQuadByDistance(geometry, localQuadDistanceView(), [&] (const D3D11QuadDistanceMesh& mesh) {
+      count += mesh.indices.size() / 3;
+      return true;
+    }));
+    return count;
+  };
+
+  auto coarse = triangleCount(100, 25);
+  assert(coarse < triangleCount(100, 0));
+  assert(coarse < triangleCount(200, 25));
+  assert(triangleCount(0, 0) > 1);
+}
+
 static void testPackedVertexAttributes() {
   struct Vertex {
     Point position;
@@ -169,6 +194,7 @@ static void testProfileMoves() {
 int main() {
   testDistance();
   testSharedDiagonal();
+  testManualLocalSize();
   testPackedVertexAttributes();
   testProfileMoves();
 }

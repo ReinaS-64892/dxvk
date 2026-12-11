@@ -2,6 +2,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <string>
 #include <sstream>
@@ -67,6 +68,16 @@ namespace dxvk {
       return result.ec == std::errc() && result.ptr == text.data() + text.size();
     }
 
+    double parseSize(std::string_view text) {
+      text = trim(text);
+      if (text.empty())
+        return 0.0;
+      double value = 0.0;
+      auto result = std::from_chars(text.data(), text.data() + text.size(), value);
+      return result.ec == std::errc() && result.ptr == text.data() + text.size()
+          && std::isfinite(value) && value > 0.0 ? value : 0.0;
+    }
+
     template<typename T>
     void addUnique(std::vector<T>& items, const T& item) {
       if (std::find(items.begin(), items.end(), item) == items.end())
@@ -90,6 +101,7 @@ namespace dxvk {
       std::string_view shape;
       uint32_t triangles = 0;
       uint32_t planarTriangles = 0;
+      double manualWorldSize = 0, manualSplitSize = 0;
       std::optional<Sha1Hash> vs, ps, geometry;
       std::optional<std::pair<uint32_t, uint32_t>> model;
       while (!lines.empty()) {
@@ -121,6 +133,10 @@ namespace dxvk {
           readHash(ps);
         else if (field == "# Geometry SHA-1")
           readHash(geometry);
+        else if (field == "# Manual world size (m)")
+          manualWorldSize = parseSize(line);
+        else if (field == "# Manual split size (m)")
+          manualSplitSize = parseSize(line);
         else if (field == "# Planar triangles") {
           uint32_t planar, total;
           auto first = take(line, '/');
@@ -152,7 +168,7 @@ namespace dxvk {
         addUnique(profiles.hiddenPlanes, { { *vs, *ps }, *geometry, triangles ? triangles : 2u, quad });
       else if (role == Role::Verified && triangles)
         addUnique(profiles.verified, { { *vs, *ps }, *geometry, model ? model->first : 0u, model ? model->second : 0u,
-          triangles, quad, planarTriangles, bool(model) });
+          triangles, quad, planarTriangles, bool(model), manualWorldSize, manualSplitSize });
     }
 
     bool isProfileDirectory(const std::filesystem::path& path) {
@@ -186,7 +202,8 @@ namespace dxvk {
     return shaders == other.shaders && geometry == other.geometry
         && slot == other.slot && byteOffset == other.byteOffset
         && triangles == other.triangles && quad == other.quad
-        && planarTriangles == other.planarTriangles && hasModel == other.hasModel;
+        && planarTriangles == other.planarTriangles && hasModel == other.hasModel
+        && manualWorldSize == other.manualWorldSize && manualSplitSize == other.manualSplitSize;
   }
 
   bool D3D11QuadLiveProfiles::operator==(const D3D11QuadLiveProfiles& other) const {
@@ -270,6 +287,9 @@ namespace dxvk {
         contents << "# Longest primitive side (m): " << plane.longestSide << '\n';
     } else {
       contents << "# World size unavailable\n";
+      if (!primitive)
+        contents << "# Measured span (local units): " << plane.span << '\n';
+      contents << "# Manual world size (m):\n# Manual split size (m):\n";
     }
     const char* prefix = plane.primitive == D3D11QuadPrimitive::Quad ? "unity-quad-"
                        : primitive ? "unity-plane-" : "plane-";

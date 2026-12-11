@@ -43,6 +43,9 @@ static auto checkTiledPlane() {
   const float smaller[] = { .1f,0,0,0, 0,1,0,0, 0,0,.1f,0, 0,0,0,1 };
   auto small = probeQuadPlane(draw, smaller);
   assert(small && small->span < 100);
+  auto local = probeQuadPlane(draw, nullptr);
+  assert(local && !local->worldMeasured && local->geometry == measurement->geometry);
+  assert(local->triangles == 32 && local->drawTriangles == 33);
   return *measurement;
 }
 
@@ -184,9 +187,13 @@ static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
   auto approved = root / "verifid-target";
   std::filesystem::create_directory(approved);
   std::filesystem::rename(unity, approved / unity.filename());
+  {
+    std::ofstream manual(approved / unity.filename(), std::ios::app);
+    manual << "# Manual world size (m): 1500\n# Manual split size (m): 25\n";
+  }
   live = profiles.read(error);
   assert(live && std::any_of(live->verified.begin(), live->verified.end(), [] (const auto& item) {
-    return item.triangles == 200 && !item.hasModel;
+    return item.triangles == 200 && !item.hasModel && item.manualWorldSize == 1500 && item.manualSplitSize == 25;
   }));
 
   std::filesystem::remove_all(root);
