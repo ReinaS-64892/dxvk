@@ -129,6 +129,7 @@ namespace dxvk {
   };
 
   std::optional<D3D11QuadPlaneMeasurement> probeQuadPlane(const D3D11QuadPlaneDraw& draw, const float* model);
+  Sha1Hash hashQuadPlanePositions(const std::vector<std::array<float, 3>>& positions, uint8_t topologyTag);
   std::vector<uint8_t> selectQuadPlaneTriangles(const std::vector<std::array<float, 3>>& positions, const float* model);
 
 }

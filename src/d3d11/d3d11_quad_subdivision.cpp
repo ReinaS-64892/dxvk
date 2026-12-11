@@ -63,6 +63,11 @@ namespace dxvk {
       }
     }
 
+    bool isTrianglePatchDraw(const D3D11ContextState& state) {
+      return state.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_3_CONTROL_POINT_PATCHLIST
+          && state.hs && state.ds && !state.gs;
+    }
+
     template<typename T, typename U>
     T bitCast(U value) {
       static_assert(sizeof(T) == sizeof(U));
@@ -217,17 +222,18 @@ namespace dxvk {
                      bool& evaluated, bool& readable, PlanarKey key, PlanarSource source,
                      BufferData vertices, BufferData indices, const std::vector<BufferData>& streams) {
       auto& draw = source.draw;
+      uint32_t count = draw.elementCount();
       uint64_t firstIndex = uint64_t(draw.indexOffset) + uint64_t(draw.first) * draw.indexSize;
-      if (draw.indexSize && (!indices.data || !indices.contains(firstIndex, size_t(draw.count) * draw.indexSize)))
+      if (draw.indexSize && (!indices.data || !indices.contains(firstIndex, size_t(count) * draw.indexSize)))
         return { };
-      if ((!vertices.data && streams.empty()) || draw.count != D3D11QuadPlaneDraw::UnityQuadElements
+      if ((!vertices.data && streams.empty()) || !count || count > D3D11QuadPlaneDraw::UnityQuadElements
        || draw.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
         return { };
 
       std::array<uint8_t, D3D11QuadPlaneDraw::UnityQuadElements * D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES> packed;
-      uint32_t size = draw.count * draw.stride;
+      uint32_t size = count * draw.stride;
       std::memset(packed.data(), 0, size);
-      for (uint32_t i = 0; i < draw.count; i++) {
+      for (uint32_t i = 0; i < count; i++) {
         int64_t vertex = int64_t(draw.first) + i;
         if (draw.indexSize) {
           uint32_t index = 0;
@@ -259,6 +265,7 @@ namespace dxvk {
       for (auto& stream : key.streams)
         stream.revision = 0;
       key.capturedVertices = Sha1Hash::compute(packed.data(), size);
+      draw.count = count;
       draw.first = 0;
       draw.vertexOffset = 0;
       draw.indexSize = 0;
@@ -314,7 +321,7 @@ namespace dxvk {
       const auto& draw = entry.source.draw;
       const uint8_t* indices = nullptr;
       if (draw.indexSize) {
-        uint32_t count = draw.strip ? draw.count : draw.count - draw.count % 3;
+        uint32_t count = draw.elementCount();
         indices = draw.indices.range(uint64_t(draw.indexOffset) + uint64_t(draw.first) * draw.indexSize,
                                      size_t(count) * draw.indexSize);
         if (!indices)
@@ -355,11 +362,12 @@ namespace dxvk {
           }))
         return false;
 
-      auto hash = Sha1Hash::compute(geometry.positions.data(), geometry.positions.size() * sizeof(geometry.positions[0]));
+      uint8_t topologyTag = draw.topologyTag();
+      auto hash = hashQuadPlanePositions(geometry.positions, topologyTag);
       const auto& reports = entry.source.profiles->verified;
       const Profile* report = nullptr;
       for (const auto& approval : reports) {
-        if (approval.shaders != entry.key->shaders || approval.geometry != hash
+        if (approval.shaders != entry.key->shaders || approval.topologyTag != topologyTag || approval.geometry != hash
          || approval.triangles != geometry.positions.size() / 3)
           continue;
         if (!report || (entry.view.local && report->manualWorldSize == 0.0 && approval.manualWorldSize > 0.0))
@@ -522,7 +530,8 @@ namespace dxvk {
         [&] (uint8_t* output) { std::memcpy(output, result.indices.data(), indexBytes); });
       ctx->flushCommandList(nullptr, 0u);
       device->waitForResource(*indices, DxvkAccess::Write);
-      Logger::info(str::format("D3D11 quad distance: prepared ", result.indices.size() / 3, " triangles",
+      Logger::info(str::format("D3D11 quad distance: prepared ", result.indices.size() / 3,
+        entry.source.draw.patchPoints ? " three-control-point patches" : " triangles",
         entry.view.local && geometry.manualWorldSize > 0.0
           ? str::format(", manual world size ", geometry.manualWorldSize, " m, split size ",
                         geometry.manualSplitSize > 0.0 ? geometry.manualSplitSize : 10.0, " m")
@@ -1242,14 +1251,19 @@ namespace dxvk {
       if (auto profiles = m_analysis->liveProfiles(&m_liveProfileRevision)) {
         if (!m_liveProfiles || m_liveProfiles->verified != profiles->verified) {
           m_planarDrawCounts.clear();
+          m_trianglePatchDrawCounts.clear();
           m_hasStagedTargets = false;
           for (const auto& report : profiles->verified) {
-            if (report.topologyTag)
+            if (report.topologyTag) {
               m_hasStagedTargets = true;
-            else if (!report.quad)
+              if (report.topologyTag == 3)
+                m_trianglePatchDrawCounts.push_back(report.triangles * 3);
+            } else if (!report.quad) {
               m_planarDrawCounts.push_back(report.triangles * 3);
+            }
           }
           std::sort(m_planarDrawCounts.begin(), m_planarDrawCounts.end());
+          std::sort(m_trianglePatchDrawCounts.begin(), m_trianglePatchDrawCounts.end());
           m_reportedDistancePairs.clear();
           m_reportedDistanceSkips.clear();
           m_reportedStagedTargets.clear();
@@ -1414,7 +1428,7 @@ namespace dxvk {
     refreshLiveProfiles();
     bool checkHidden = m_analyze && m_liveProfiles && !m_hiddenDrawCounts.empty()
       && (sample.strip || std::binary_search(m_hiddenDrawCounts.begin(), m_hiddenDrawCounts.end(), sample.maxTriangleCount()));
-    bool checkVerified = sample.topologyTag() && m_hasStagedTargets
+    bool checkVerified = sample.topologyTag() && !(m_distance && isTrianglePatchDraw(state)) && m_hasStagedTargets
       && m_reportedStagedTargets.size() < MaxReportedPairs;
     bool analyze = m_analyze && (primitive || m_analyzeFull);
     if (!checkHidden && !checkVerified && !analyze)
@@ -1581,18 +1595,20 @@ namespace dxvk {
   D3D11QuadSubdivision::DrawResult D3D11QuadSubdivision::prepareDraw(
           D3D11Device& device, const D3D11ContextState& state,
           const VkDrawIndexedIndirectCommand& draw, bool statisticsActive, bool indexed) {
-    if (!m_analyze && m_liveDirectories && m_analysis && (state.gs || state.hs || state.ds))
+    bool trianglePatch = m_distance && isTrianglePatchDraw(state);
+    if (!trianglePatch && !m_analyze && m_liveDirectories && m_analysis && (state.gs || state.hs || state.ds))
       inspectPlane(state, draw, indexed, statisticsActive);
 
     bool strip = state.ia.primitiveTopology == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
-    bool sixPositions = !strip && draw.indexCount == 6;
+    bool sixPositions = !trianglePatch && !strip && draw.indexCount == 6;
     if (!sixPositions) {
       if (!m_distance || draw.indexCount < 3
        || draw.indexCount > D3D11QuadPlaneDraw::MaxElements)
         return { };
       refreshLiveProfiles();
-      bool candidate = strip ? !m_planarDrawCounts.empty()
-        : std::binary_search(m_planarDrawCounts.begin(), m_planarDrawCounts.end(), draw.indexCount - draw.indexCount % 3);
+      const auto& counts = trianglePatch ? m_trianglePatchDrawCounts : m_planarDrawCounts;
+      bool candidate = strip ? !counts.empty()
+        : std::binary_search(counts.begin(), counts.end(), draw.indexCount - draw.indexCount % 3);
       if (!candidate)
         return { };
     }
@@ -1608,7 +1624,7 @@ namespace dxvk {
     refreshLiveProfiles();
 
     auto sameDraw = [&] (const Profile& report) {
-      return !report.topologyTag && report.shaders == pair && (strip ? report.triangles <= draw.indexCount - 2
+      return report.topologyTag == (trianglePatch ? 3 : 0) && report.shaders == pair && (strip ? report.triangles <= draw.indexCount - 2
                                               : report.triangles == draw.indexCount / 3);
     };
     bool reviewed = m_liveProfiles
@@ -1639,8 +1655,8 @@ namespace dxvk {
       return unsupported(&Counters::instanced, "unsupported instance count or base instance");
 
     const auto& ia = state.ia;
-    if ((!strip && ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
-     || state.hs || state.ds || state.gs || statisticsActive || state.om.minUav < state.om.maxUav
+    if ((!trianglePatch && ((!strip && ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST) || state.hs || state.ds || state.gs))
+     || statisticsActive || state.om.minUav < state.om.maxUav
      || state.instances[D3D11ShaderType::eVertex].instanceCount
      || state.instances[D3D11ShaderType::ePixel].instanceCount
      || std::any_of(state.so.targets.begin(), state.so.targets.end(), [] (const auto& target) { return target.buffer != nullptr; })
@@ -1669,7 +1685,7 @@ namespace dxvk {
         ? "model binding differs from report" : "world-to-clip transform unrecognized");
     bool planar = approved && m_distance
       && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& report) {
-           return !report.quad && matchesDraw(report);
+           return (trianglePatch || !report.quad) && matchesDraw(report);
          });
     bool manual = approved && m_distance
       && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& report) {
@@ -1920,7 +1936,7 @@ namespace dxvk {
 
     if (m_distance) {
       auto view = localQuadDistanceView();
-      if (matrix && scale >= 0) {
+      if (!trianglePatch && matrix && scale >= 0) {
         auto projection = readMatrix(transform->projection);
         if (projection) {
           if (auto measured = readQuadDistanceView(matrix->data(), projection->data()))
@@ -1948,16 +1964,19 @@ namespace dxvk {
           source.indices = snapshot(*ib.buffer.ptr());
         source.count = draw.indexCount;
         source.strip = strip;
+        source.patchPoints = trianglePatch ? 3u : 0u;
         source.first = draw.firstIndex;
         source.baseVertex = draw.vertexOffset;
         source.vertexOffset = vb.offset;
         source.stride = quad.stride;
         source.indexOffset = indexed ? ib.offset : 0;
         source.indexSize = indexSize;
+        bool smallPatchDraw = trianglePatch && source.elementCount() <= D3D11QuadPlaneDraw::UnityQuadElements;
         DistanceWorker::PlanarKey key = { { vb.buffer->GetCookie(), vb.buffer->m_quadRevision.load(std::memory_order_relaxed),
           indexed ? ib.buffer->GetCookie() : 0, indexed ? ib.buffer->m_quadRevision.load(std::memory_order_relaxed) : 0,
           draw.firstIndex, draw.indexCount, uint32_t(draw.vertexOffset), vb.offset,
-          (uint64_t(indexSize | (strip ? 8u : 0u)) << 32) | source.indexOffset, m_liveProfileRevision }, pair, fields, std::nullopt, std::move(streams) };
+          (uint64_t(indexSize | (strip ? 8u : 0u) | (uint32_t(source.patchPoints) << 4)) << 32) | source.indexOffset,
+          m_liveProfileRevision }, pair, fields, std::nullopt, std::move(streams) };
         DistanceWorker::PlanarSource job = { std::move(source), m_liveProfiles, { } };
         job.streams.reserve(key.streams.size());
         for (const auto& stream : key.streams)
@@ -1967,7 +1986,7 @@ namespace dxvk {
         }) : bool(job.draw.vertices.bytes);
         if (allStreamsKnown && (!indexed || job.draw.indices.bytes)) {
           mesh = m_distance->get(device.GetDXVKDevice(), quad, view, evaluated, std::move(key), std::move(job));
-        } else if (sixPositions) {
+        } else if (sixPositions || smallPatchDraw) {
           if (!key.fields.count) {
             for (const auto& attribute : quad.attributes) {
               if (attribute.components)
@@ -2006,7 +2025,8 @@ namespace dxvk {
         if (m_reportedDistancePairs.size() < MaxReportedPairs
          && std::find(m_reportedDistancePairs.begin(), m_reportedDistancePairs.end(), pair) == m_reportedDistancePairs.end()) {
           m_reportedDistancePairs.push_back(pair);
-          Logger::info(str::format("D3D11 quad distance: using ", mesh.indexCount / 3, " triangles, VS ", vs.toString(),
+          Logger::info(str::format("D3D11 quad distance: using ", mesh.indexCount / 3,
+            trianglePatch ? " three-control-point patches, VS " : " triangles, VS ", vs.toString(),
             ", PS ", ps.toString(), view.local ? ", local-coordinate subdivision" : "",
             mesh.streams ? str::format(", vertex streams ", mesh.streams->size()) : "",
             unboundSlots || constantSlots ? str::format(", kept ", unboundSlots, " unbound and ",

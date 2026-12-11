@@ -365,13 +365,16 @@ namespace dxvk {
     }
 
     result.topologyTag = draw.topologyTag();
-    if (primitive != D3D11QuadPrimitive::None || (worldMeasured ? result.span >= 100.0 : result.triangles != 0)) {
-      Sha1Data chunks[] = { { &result.topologyTag, sizeof(result.topologyTag) },
-                            { positions.data(), positions.size() * sizeof(positions[0]) } };
-      result.geometry = result.topologyTag ? Sha1Hash::compute(2, chunks) : Sha1Hash::compute(1, chunks + 1);
-    }
+    if (primitive != D3D11QuadPrimitive::None || (worldMeasured ? result.span >= 100.0 : result.triangles != 0))
+      result.geometry = hashQuadPlanePositions(positions, result.topologyTag);
 
     return result;
+  }
+
+  Sha1Hash hashQuadPlanePositions(const std::vector<std::array<float, 3>>& positions, uint8_t topologyTag) {
+    Sha1Data chunks[] = { { &topologyTag, sizeof(topologyTag) },
+                          { positions.data(), positions.size() * sizeof(positions[0]) } };
+    return topologyTag ? Sha1Hash::compute(2, chunks) : Sha1Hash::compute(1, chunks + 1);
   }
 
 }

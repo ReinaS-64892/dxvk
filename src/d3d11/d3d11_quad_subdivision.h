@@ -180,6 +180,7 @@ namespace dxvk {
     std::unique_ptr<D3D11QuadAnalysis> m_analysis;
     std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;
     std::vector<uint32_t> m_planarDrawCounts;
+    std::vector<uint32_t> m_trianglePatchDrawCounts;
     std::vector<uint32_t> m_hiddenDrawCounts;
     uint64_t m_liveProfileRevision = 0;
     bool m_reportedHiddenPlane = false;
