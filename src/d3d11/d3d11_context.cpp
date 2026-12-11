@@ -3584,8 +3584,24 @@ namespace dxvk {
 
     const auto& vb = m_state.ia.vertexBuffers[mesh.slot];
     const auto& ib = m_state.ia.indexBuffer;
+    struct SavedStream {
+      DxvkBufferSlice original;
+      DxvkBufferSlice replacement;
+      uint32_t slot;
+      uint32_t stride;
+    };
+    std::vector<SavedStream> streams;
+    if (mesh.streams) {
+      streams.reserve(mesh.streams->size());
+      for (const auto& stream : *mesh.streams) {
+        const auto& binding = m_state.ia.vertexBuffers[stream.slot];
+        streams.push_back({ binding.buffer->GetBufferSlice(binding.offset),
+          mesh.vertices.subSlice(stream.offset, stream.length), stream.slot, stream.stride });
+      }
+    }
     EmitCs([
       cMesh = std::move(mesh),
+      cStreams = std::move(streams),
       cVertex = vb.buffer->GetBufferSlice(vb.offset),
       cIndex = ib.buffer ? ib.buffer->GetBufferSlice(ib.offset) : DxvkBufferSlice(),
       cInstances = draw.instanceCount,
@@ -3594,7 +3610,11 @@ namespace dxvk {
       cStride = vb.stride,
       cIndexType = ib.format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32
     ] (DxvkContext* ctx) mutable {
-      ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cMesh.vertices), cStride);
+      if (cStreams.empty())
+        ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cMesh.vertices), cStride);
+      else
+        for (auto& stream : cStreams)
+          ctx->bindVertexBuffer(stream.slot, std::move(stream.replacement), stream.stride);
       ctx->bindIndexBuffer(Forwarder::move(cMesh.indices), cMesh.indexType);
       if (cStrip)
         ctx->setInputAssemblyState(DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false));
@@ -3603,7 +3623,11 @@ namespace dxvk {
       if (cStrip)
         ctx->setInputAssemblyState(DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, true));
       ctx->bindIndexBuffer(Forwarder::move(cIndex), cIndexType);
-      ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cVertex), cStride);
+      if (cStreams.empty())
+        ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cVertex), cStride);
+      else
+        for (auto& stream : cStreams)
+          ctx->bindVertexBuffer(stream.slot, std::move(stream.original), stream.stride);
     });
     return true;
   }

@@ -36,11 +36,19 @@ namespace dxvk {
   public:
 
     struct Mesh {
+      struct VertexStream {
+        uint32_t slot;
+        uint32_t stride;
+        VkDeviceSize offset;
+        VkDeviceSize length;
+      };
+
       DxvkBufferSlice vertices;
       DxvkBufferSlice indices;
       VkIndexType indexType = VK_INDEX_TYPE_UINT16;
       uint32_t indexCount = 0;
       uint32_t slot = 0;
+      std::shared_ptr<const std::vector<VertexStream>> streams = nullptr;
     };
 
     struct DrawResult {

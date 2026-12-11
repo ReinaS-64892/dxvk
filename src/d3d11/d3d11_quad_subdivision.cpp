@@ -55,12 +55,28 @@ namespace dxvk {
 
     struct VertexFields {
       std::array<D3D11QuadDistanceGeometry::Field, MaxNumVertexAttributes> fields = { };
+      std::array<uint8_t, MaxNumVertexAttributes> streams = { };
       uint32_t count = 0;
       bool requireUnitW = false;
 
       bool operator==(const VertexFields& other) const {
         return count == other.count && requireUnitW == other.requireUnitW
-            && std::equal(fields.begin(), fields.begin() + count, other.fields.begin());
+            && std::equal(fields.begin(), fields.begin() + count, other.fields.begin())
+            && std::equal(streams.begin(), streams.begin() + count, other.streams.begin());
+      }
+    };
+
+    struct InputStream {
+      uint64_t cookie;
+      uint64_t revision;
+      uint32_t slot;
+      uint32_t offset;
+      uint32_t stride;
+      uint32_t packedOffset;
+
+      bool operator==(const InputStream& other) const {
+        return cookie == other.cookie && revision == other.revision && slot == other.slot
+            && offset == other.offset && stride == other.stride && packedOffset == other.packedOffset;
       }
     };
 
@@ -69,16 +85,18 @@ namespace dxvk {
       D3D11QuadPair shaders;
       VertexFields fields = { };
       std::optional<Sha1Hash> capturedVertices = std::nullopt;
+      std::vector<InputStream> streams;
 
       bool operator==(const PlanarKey& other) const {
         return draw == other.draw && shaders == other.shaders && fields == other.fields
-            && capturedVertices == other.capturedVertices;
+            && capturedVertices == other.capturedVertices && streams == other.streams;
       }
     };
 
     struct PlanarSource {
       D3D11QuadPlaneDraw draw;
       std::shared_ptr<const D3D11QuadLiveProfiles> profiles;
+      std::vector<D3D11QuadPlaneDraw::Snapshot> streams;
     };
 
     struct Entry {
@@ -167,12 +185,13 @@ namespace dxvk {
 
     Mesh getCaptured(const Rc<DxvkDevice>& device, const Quad& quad, const View& view,
                      bool& evaluated, bool& readable, PlanarKey key, PlanarSource source,
-                     BufferData vertices, BufferData indices) {
+                     BufferData vertices, BufferData indices, const std::vector<BufferData>& streams) {
       auto& draw = source.draw;
       uint64_t firstIndex = uint64_t(draw.indexOffset) + uint64_t(draw.first) * draw.indexSize;
       if (draw.indexSize && (!indices.data || !indices.contains(firstIndex, size_t(draw.count) * draw.indexSize)))
         return { };
-      if (!vertices.data || draw.count != D3D11QuadPlaneDraw::UnityQuadElements)
+      if ((!vertices.data && streams.empty()) || draw.count != D3D11QuadPlaneDraw::UnityQuadElements
+       || draw.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
         return { };
 
       std::array<uint8_t, D3D11QuadPlaneDraw::UnityQuadElements * D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES> packed;
@@ -190,20 +209,31 @@ namespace dxvk {
         uint64_t offset = uint64_t(draw.vertexOffset) + uint64_t(vertex) * draw.stride;
         for (uint32_t j = 0; j < key.fields.count; j++) {
           const auto& field = key.fields.fields[j];
-          if (!vertices.contains(offset + field.offset, field.size))
+          auto data = vertices;
+          uint64_t start = offset + field.offset;
+          if (!streams.empty()) {
+            uint32_t streamIndex = key.fields.streams[j];
+            const auto& stream = key.streams[streamIndex];
+            data = streams[streamIndex];
+            start = uint64_t(stream.offset) + uint64_t(vertex) * stream.stride + (field.offset - stream.packedOffset);
+          }
+          if (!data.data || !data.contains(start, field.size))
             return { };
           std::memcpy(packed.data() + i * draw.stride + field.offset,
-                      vertices.data + (offset + field.offset - vertices.first), field.size);
+                      data.data + (start - data.first), field.size);
         }
       }
 
       key.draw[1] = 0;
       key.draw[3] = 0;
+      for (auto& stream : key.streams)
+        stream.revision = 0;
       key.capturedVertices = Sha1Hash::compute(packed.data(), size);
       draw.first = 0;
       draw.vertexOffset = 0;
       draw.indexSize = 0;
       draw.indices = { };
+      source.streams.clear();
       readable = true;
       return get(device, quad, view, evaluated, key, std::move(source), packed.data());
     }
@@ -266,8 +296,17 @@ namespace dxvk {
             size_t start = geometry.vertices.size();
             geometry.vertices.resize(start + draw.stride);
             auto output = geometry.vertices.data() + start;
-            for (const auto& field : geometry.fields) {
-              auto data = draw.vertices.range(offset + field.offset, field.size);
+            for (size_t i = 0; i < geometry.fields.size(); i++) {
+              const auto& field = geometry.fields[i];
+              const uint8_t* data;
+              if (entry.source.streams.empty()) {
+                data = draw.vertices.range(offset + field.offset, field.size);
+              } else {
+                uint32_t streamIndex = entry.key->fields.streams[i];
+                const auto& stream = entry.key->streams[streamIndex];
+                uint64_t start = uint64_t(stream.offset) + uint64_t(vertex) * stream.stride + (field.offset - stream.packedOffset);
+                data = entry.source.streams[streamIndex].range(start, field.size);
+              }
               if (!data)
                 return false;
               std::memcpy(output + field.offset, data, field.size);
@@ -350,9 +389,9 @@ namespace dxvk {
       bool complete = subdivideQuadByDistance(geometry, entry.view, [&] (const D3D11QuadDistanceMesh& part) {
         if (stopping || result.indices.size() + part.indices.size() > UINT32_MAX)
           return false;
-        if (entry.view.local && result.vertices.size() + part.vertices.size()
+        if ((entry.view.local || (entry.key && !entry.key->streams.empty())) && result.vertices.size() + part.vertices.size()
          + (result.indices.size() + part.indices.size()) * sizeof(uint32_t) > LargeMeshBudget) {
-          Logger::warn("D3D11 quad distance: local subdivision exceeded the mesh memory budget");
+          Logger::warn("D3D11 quad distance: subdivision exceeded the mesh memory budget");
           return false;
         }
 
@@ -368,7 +407,7 @@ namespace dxvk {
       const auto& device = entry.device;
       auto ctx = device->createContext();
       ctx->beginRecording(device->createCommandList());
-      auto upload = [&] (const void* data, size_t size, VkBufferUsageFlagBits usage, VkAccessFlagBits access) {
+      auto upload = [&] (size_t size, VkBufferUsageFlagBits usage, VkAccessFlagBits access, auto write) {
         DxvkBufferCreateInfo info = { };
         info.size = size;
         info.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -383,17 +422,44 @@ namespace dxvk {
         stagingInfo.access = VK_ACCESS_TRANSFER_READ_BIT;
         auto staging = device->createBuffer(stagingInfo,
           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        if (!staging->mapPtr(0))
+        auto mapped = static_cast<uint8_t*>(staging->mapPtr(0));
+        if (!mapped)
           throw DxvkError("distance mesh staging buffer has no mapping");
-        std::memcpy(staging->mapPtr(0), data, size);
+        write(mapped);
         ctx->uploadBuffer(buffer, 0, staging, 0, size);
         return buffer;
       };
 
-      auto vertices = upload(result.vertices.data(), result.vertices.size(),
-        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
-      auto indices = upload(result.indices.data(), result.indices.size() * sizeof(uint32_t),
-        VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_ACCESS_INDEX_READ_BIT);
+      std::shared_ptr<std::vector<Mesh::VertexStream>> streams;
+      size_t vertexBytes = result.vertices.size();
+      size_t vertexCount = vertexBytes / quad.stride;
+      if (entry.key && !entry.key->streams.empty()) {
+        streams = std::make_shared<std::vector<Mesh::VertexStream>>();
+        vertexBytes = 0;
+        for (const auto& stream : entry.key->streams) {
+          size_t length = vertexCount * stream.stride;
+          vertexBytes = align(vertexBytes, size_t(16));
+          streams->push_back({ stream.slot, stream.stride, vertexBytes, length });
+          vertexBytes += length;
+        }
+      }
+      auto vertices = upload(vertexBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT,
+        [&] (uint8_t* output) {
+          if (!streams) {
+            std::memcpy(output, result.vertices.data(), vertexBytes);
+            return;
+          }
+          for (size_t i = 0; i < streams->size(); i++) {
+            const auto& stream = (*streams)[i];
+            size_t packedOffset = entry.key->streams[i].packedOffset;
+            for (size_t vertex = 0; vertex < vertexCount; vertex++)
+              std::memcpy(output + stream.offset + vertex * stream.stride,
+                          result.vertices.data() + vertex * quad.stride + packedOffset, stream.stride);
+          }
+        });
+      size_t indexBytes = result.indices.size() * sizeof(uint32_t);
+      auto indices = upload(indexBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VK_ACCESS_INDEX_READ_BIT,
+        [&] (uint8_t* output) { std::memcpy(output, result.indices.data(), indexBytes); });
       ctx->flushCommandList(nullptr, 0u);
       device->waitForResource(*indices, DxvkAccess::Write);
       Logger::info(str::format("D3D11 quad distance: prepared ", result.indices.size() / 3, " triangles",
@@ -402,7 +468,7 @@ namespace dxvk {
                         geometry.manualSplitSize > 0.0 ? geometry.manualSplitSize : 10.0, " m")
           : ""));
       return { DxvkBufferSlice(std::move(vertices)), DxvkBufferSlice(std::move(indices)),
-               VK_INDEX_TYPE_UINT32, uint32_t(result.indices.size()), 0u };
+               VK_INDEX_TYPE_UINT32, uint32_t(result.indices.size()), 0u, std::move(streams) };
     }
   };
 
@@ -1526,33 +1592,56 @@ namespace dxvk {
       return unsupported(&Counters::layoutUnsupported, "incompatible input layout or index buffer");
 
     const uint32_t attributeCount = layout->GetAttributeCount();
-    uint32_t vertexBinding = UINT32_MAX;
+    std::array<uint32_t, DxvkLimits::MaxNumVertexBindings> slots;
+    uint32_t slotCount = 0;
     for (uint32_t i = 0; i < layout->GetBindingCount(); i++) {
       auto binding = layout->GetInput(attributeCount + i).binding();
       if (m_distance && binding.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE)
         continue;
-
-      if (binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX || vertexBinding != UINT32_MAX)
-        return unsupported(&Counters::layoutUnsupported, "multiple vertex streams or unsupported input rate");
-      vertexBinding = binding.binding;
+      if (binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX)
+        return unsupported(&Counters::layoutUnsupported, "unsupported vertex input rate");
+      slots[slotCount++] = binding.binding;
     }
 
-    if (vertexBinding == UINT32_MAX)
+    if (!slotCount)
       return unsupported(&Counters::layoutUnsupported, "missing per-vertex input stream");
+    bool multiStream = slotCount > 1;
+    if (multiStream && (!m_distance || !approved))
+      return unsupported(&Counters::layoutUnsupported, "multiple vertex streams require an approved distance report");
 
+    uint32_t vertexBinding = slots[0];
+    if (multiStream && layout->quadPositionAttribute < attributeCount)
+      vertexBinding = layout->GetInput(layout->quadPositionAttribute).attribute().binding;
     const auto& vb = ia.vertexBuffers[vertexBinding];
-    if (!vb.buffer || !vb.stride || vb.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
-      return unsupported(&Counters::layoutUnsupported, "missing vertex buffer or unsupported stride");
 
     Quad quad;
-    quad.stride = vb.stride;
+    std::vector<DistanceWorker::InputStream> streams;
+    if (multiStream)
+      streams.reserve(slotCount);
+    std::array<uint8_t, DxvkLimits::MaxNumVertexBindings> streamIndices = { };
+    std::array<bool, DxvkLimits::MaxNumVertexBindings> perVertex = { };
+    for (uint32_t i = 0; i < slotCount; i++) {
+      uint32_t slot = slots[i];
+      const auto& buffer = ia.vertexBuffers[slot];
+      if (!buffer.buffer || !buffer.stride || buffer.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
+        return unsupported(&Counters::layoutUnsupported, "missing vertex buffer or unsupported stride");
 
-    bool flexible = false;
+      perVertex[slot] = true;
+      if (multiStream) {
+        streamIndices[slot] = uint8_t(i);
+        quad.stride = align(quad.stride, 16u);
+        streams.push_back({ buffer.buffer->GetCookie(), buffer.buffer->m_quadRevision.load(std::memory_order_relaxed),
+          slot, buffer.offset, buffer.stride, quad.stride });
+      }
+      quad.stride += buffer.stride;
+    }
+
+    bool flexible = multiStream;
     auto mayCopyAttributes = [&] {
       flexible = approved && m_distance;
       return flexible;
     };
-    for (uint32_t i = 0; i < layout->GetAttributeCount(); i++) {
+    for (uint32_t i = 0; i < attributeCount && !flexible; i++) {
       auto attr = layout->GetInput(i).attribute();
       if (attr.binding != vertexBinding)
         continue;
@@ -1595,22 +1684,25 @@ namespace dxvk {
       if (position >= attributeCount)
         return unsupported(&Counters::attributesUnsupported, "POSITION0 uses an unsupported format");
       auto xyz = layout->GetInput(position).attribute();
-      if (xyz.binding != vertexBinding || (transform && xyz.location != transform->positionRegister))
+      if (!perVertex[xyz.binding] || (transform && xyz.location != transform->positionRegister))
         return unsupported(&Counters::attributesUnsupported, "POSITION0 does not match the vertex transform", layout, position, vb.stride);
 
       fields.requireUnitW = xyz.format == VK_FORMAT_R32G32B32A32_SFLOAT && transform && transform->usesPositionW;
       quad.attributes = { };
-      quad.attributes[0] = { xyz.offset, 3 };
+      quad.attributes[0] = { xyz.offset + (multiStream ? streams[streamIndices[xyz.binding]].packedOffset : 0), 3 };
       auto overlaps = [] (uint32_t a, uint32_t aSize, uint32_t b, uint32_t bSize) {
         return a < b + bSize && b < a + aSize;
       };
       for (uint32_t i = 0; i < attributeCount; i++) {
         auto input = layout->GetInput(i).attribute();
-        if (input.binding != vertexBinding)
+        if (!perVertex[input.binding])
           continue;
+        uint32_t stride = ia.vertexBuffers[input.binding].stride;
         uint32_t size = uint32_t(lookupFormatInfo(input.format)->elementSize);
-        if (!size || input.offset > vb.stride || size > vb.stride - input.offset)
-          return unsupported(&Counters::attributesUnsupported, "per-vertex attribute extends past the stride", layout, i, vb.stride);
+        if (!size || input.offset > stride || size > stride - input.offset)
+          return unsupported(&Counters::attributesUnsupported, "per-vertex attribute extends past the stride", layout, i, stride);
+        uint32_t streamIndex = streamIndices[input.binding];
+        uint32_t packedOffset = multiStream ? streams[streamIndex].packedOffset : 0;
         bool interpolate = input.format == VK_FORMAT_R32_SFLOAT || input.format == VK_FORMAT_R32G32_SFLOAT
           || input.format == VK_FORMAT_R32G32B32_SFLOAT || input.format == VK_FORMAT_R32G32B32A32_SFLOAT;
         if (interpolate && i != position) {
@@ -1623,7 +1715,8 @@ namespace dxvk {
             }
           }
         }
-        fields.fields[fields.count++] = { input.offset, size, interpolate };
+        fields.streams[fields.count] = uint8_t(streamIndex);
+        fields.fields[fields.count++] = { packedOffset + input.offset, size, interpolate };
       }
     }
 
@@ -1730,16 +1823,22 @@ namespace dxvk {
         source.first = draw.firstIndex;
         source.baseVertex = draw.vertexOffset;
         source.vertexOffset = vb.offset;
-        source.stride = vb.stride;
+        source.stride = quad.stride;
         source.indexOffset = indexed ? ib.offset : 0;
         source.indexSize = indexSize;
         DistanceWorker::PlanarKey key = { { vb.buffer->GetCookie(), vb.buffer->m_quadRevision.load(std::memory_order_relaxed),
           indexed ? ib.buffer->GetCookie() : 0, indexed ? ib.buffer->m_quadRevision.load(std::memory_order_relaxed) : 0,
           draw.firstIndex, draw.indexCount, uint32_t(draw.vertexOffset), vb.offset,
-          (uint64_t(indexSize | (strip ? 8u : 0u)) << 32) | source.indexOffset, m_liveProfileRevision }, pair, fields };
-        DistanceWorker::PlanarSource job = { std::move(source), m_liveProfiles };
-        if (job.draw.vertices.bytes && (!indexed || job.draw.indices.bytes)) {
-          mesh = m_distance->get(device.GetDXVKDevice(), quad, view, evaluated, key, std::move(job));
+          (uint64_t(indexSize | (strip ? 8u : 0u)) << 32) | source.indexOffset, m_liveProfileRevision }, pair, fields, std::nullopt, std::move(streams) };
+        DistanceWorker::PlanarSource job = { std::move(source), m_liveProfiles, { } };
+        job.streams.reserve(key.streams.size());
+        for (const auto& stream : key.streams)
+          job.streams.push_back(snapshot(*ia.vertexBuffers[stream.slot].buffer.ptr()));
+        bool allStreamsKnown = multiStream ? std::all_of(job.streams.begin(), job.streams.end(), [] (const auto& stream) {
+          return bool(stream.bytes);
+        }) : bool(job.draw.vertices.bytes);
+        if (allStreamsKnown && (!indexed || job.draw.indices.bytes)) {
+          mesh = m_distance->get(device.GetDXVKDevice(), quad, view, evaluated, std::move(key), std::move(job));
         } else if (sixPositions) {
           if (!key.fields.count) {
             for (const auto& attribute : quad.attributes) {
@@ -1747,15 +1846,19 @@ namespace dxvk {
                 key.fields.fields[key.fields.count++] = { attribute.offset, attribute.components * uint32_t(sizeof(float)), true };
             }
           }
-          auto vertices = known(*vb.buffer.ptr());
-          auto indices = indexed ? known(*ib.buffer.ptr()) : BufferData();
-          if (!vertices.data)
-            vertices = mappedBufferData(*vb.buffer.ptr());
-          if (indexed && !indices.data)
-            indices = mappedBufferData(*ib.buffer.ptr());
+          auto readableBuffer = [&] (const D3D11Buffer& buffer) {
+            auto data = known(buffer);
+            return data.data ? data : mappedBufferData(buffer);
+          };
+          auto vertices = readableBuffer(*vb.buffer.ptr());
+          auto indices = indexed ? readableBuffer(*ib.buffer.ptr()) : BufferData();
+          std::vector<BufferData> streamData;
+          streamData.reserve(key.streams.size());
+          for (const auto& stream : key.streams)
+            streamData.push_back(readableBuffer(*ia.vertexBuffers[stream.slot].buffer.ptr()));
           bool readable = false;
           mesh = m_distance->getCaptured(device.GetDXVKDevice(), quad, view, evaluated, readable,
-            std::move(key), std::move(job), vertices, indices);
+            std::move(key), std::move(job), vertices, indices, streamData);
           if (!readable)
             return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
         } else {
@@ -1774,7 +1877,8 @@ namespace dxvk {
          && std::find(m_reportedDistancePairs.begin(), m_reportedDistancePairs.end(), pair) == m_reportedDistancePairs.end()) {
           m_reportedDistancePairs.push_back(pair);
           Logger::info(str::format("D3D11 quad distance: using ", mesh.indexCount / 3, " triangles, VS ", vs.toString(),
-            ", PS ", ps.toString(), view.local ? ", local-coordinate subdivision" : ""));
+            ", PS ", ps.toString(), view.local ? ", local-coordinate subdivision" : "",
+            mesh.streams ? str::format(", vertex streams ", mesh.streams->size()) : ""));
         }
       }
       return { std::move(mesh), false };
