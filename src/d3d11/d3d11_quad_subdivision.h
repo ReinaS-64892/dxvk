@@ -183,6 +183,8 @@ namespace dxvk {
     std::vector<uint32_t> m_hiddenDrawCounts;
     uint64_t m_liveProfileRevision = 0;
     bool m_reportedHiddenPlane = false;
+    bool m_hasStagedTargets = false;
+    std::vector<D3D11QuadPair> m_reportedStagedTargets;
     std::unique_ptr<DistanceWorker> m_distance;
     struct ReportedQuad {
       Sha1Hash vs;
@@ -220,8 +222,8 @@ namespace dxvk {
     bool readPrimitivePositions(const D3D11Buffer& vb, const D3D11Buffer* ib,
                                 const D3D11QuadPlaneDraw& draw, void* positions) const;
     void refreshLiveProfiles();
-    bool hidePlaneDraw(const D3D11QuadPlaneDraw& draw, const D3D11Buffer& vb, const D3D11Buffer* ib,
-                       const D3D11QuadPair& shaders);
+    bool matchPlaneDraw(const D3D11QuadPlaneDraw& draw, const D3D11Buffer& vb, const D3D11Buffer* ib,
+                        const D3D11QuadPair& shaders, bool verified);
 
     BufferData bufferData(const D3D11Buffer& buffer, uint64_t offset, size_t size) const;
 

@@ -101,6 +101,7 @@ namespace dxvk {
       std::string_view shape;
       uint32_t triangles = 0;
       uint32_t planarTriangles = 0;
+      uint32_t topologyTag = 0;
       double manualWorldSize = 0, manualSplitSize = 0;
       std::optional<Sha1Hash> vs, ps, geometry;
       std::optional<std::pair<uint32_t, uint32_t>> model;
@@ -137,6 +138,10 @@ namespace dxvk {
           manualWorldSize = parseSize(line);
         else if (field == "# Manual split size (m)")
           manualSplitSize = parseSize(line);
+        else if (field == "# Input topology tag") {
+          if (!parseUint(trim(line), topologyTag) || topologyTag > 98)
+            return;
+        }
         else if (field == "# Planar triangles") {
           uint32_t planar, total;
           auto first = take(line, '/');
@@ -165,10 +170,10 @@ namespace dxvk {
       if (!quad && !shape.empty() && shape != "Unity Plane" && shape != "generic plane")
         return;
       if (role == Role::Hidden && (triangles || quad))
-        addUnique(profiles.hiddenPlanes, { { *vs, *ps }, *geometry, triangles ? triangles : 2u, quad });
+        addUnique(profiles.hiddenPlanes, { { *vs, *ps }, *geometry, triangles ? triangles : 2u, quad, uint8_t(topologyTag) });
       else if (role == Role::Verified && triangles)
         addUnique(profiles.verified, { { *vs, *ps }, *geometry, model ? model->first : 0u, model ? model->second : 0u,
-          triangles, quad, planarTriangles, bool(model), manualWorldSize, manualSplitSize });
+          triangles, quad, planarTriangles, bool(model), manualWorldSize, manualSplitSize, uint8_t(topologyTag) });
     }
 
     bool isProfileDirectory(const std::filesystem::path& path) {
@@ -203,7 +208,8 @@ namespace dxvk {
         && slot == other.slot && byteOffset == other.byteOffset
         && triangles == other.triangles && quad == other.quad
         && planarTriangles == other.planarTriangles && hasModel == other.hasModel
-        && manualWorldSize == other.manualWorldSize && manualSplitSize == other.manualSplitSize;
+        && manualWorldSize == other.manualWorldSize && manualSplitSize == other.manualSplitSize
+        && topologyTag == other.topologyTag;
   }
 
   bool D3D11QuadLiveProfiles::operator==(const D3D11QuadLiveProfiles& other) const {
@@ -280,6 +286,15 @@ namespace dxvk {
              << "# Shape: " << quadPrimitiveName(plane.primitive)
              << "\n# VS SHA-1: " << vs << "\n# PS SHA-1: " << ps << "\n# Geometry SHA-1: " << geometry
              << "\n# Planar triangles: " << plane.triangles << " / " << plane.drawTriangles << '\n';
+    uint8_t topology = plane.topologyTag & 63;
+    if (plane.topologyTag)
+      contents << "# Input topology tag: " << uint32_t(plane.topologyTag) << '\n';
+    if (plane.topologyTag & 64)
+      contents << "# Geometry shader: input mesh\n";
+    if (topology && topology <= 32)
+      contents << "# Tessellation: patch control mesh, " << uint32_t(topology) << " control points per patch\n";
+    if (topology > 32)
+      contents << "# Adjacency: primary triangles\n";
     if (plane.worldMeasured) {
       contents << "# Model transform: b" << slot << ", byte offset " << byteOffset
                << "\n# Measured span (m): " << plane.span << "\n# Longest source edge (m): " << plane.longestEdge << '\n';

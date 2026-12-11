@@ -38,15 +38,35 @@ namespace dxvk {
     uint32_t indexSize = 0;
     bool strip = false;
     bool primitivesOnly = false;
+    bool adjacency = false;
+    bool geometryStage = false;
+    uint8_t patchPoints = 0;
+
+    uint8_t topologyTag() const {
+      return (geometryStage ? 64 : 0) | (patchPoints ? patchPoints : adjacency ? (strip ? 34 : 33) : 0);
+    }
+
+    uint32_t elementCount() const {
+      uint32_t group = patchPoints ? patchPoints : adjacency ? 6u : 3u;
+      return strip ? count : count - count % group;
+    }
+
+    uint32_t maxTriangleCount() const {
+      if (patchPoints)
+        return (count / patchPoints) * (patchPoints - 2);
+      uint32_t vertices = adjacency ? (count + uint32_t(strip)) / 2 : count;
+      return strip ? (vertices >= 3 ? vertices - 2 : 0) : vertices / 3;
+    }
   };
 
   // Use the same triangle order for reports, hiding and replacement.
   template<typename Visit>
   bool visitPlaneVertices(const D3D11QuadPlaneDraw& draw, const uint8_t* indices, Visit visit) {
-    uint32_t count = draw.strip ? draw.count : draw.count - draw.count % 3;
+    uint32_t count = draw.elementCount();
     uint32_t restart = draw.indexSize == 2 ? 0xffffu : 0xffffffffu;
     std::array<uint32_t, 2> previous;
     uint32_t stripLength = 0;
+    uint32_t adjacencyIndex = 0;
     for (uint32_t i = 0; i < count; i++) {
       int64_t vertex = int64_t(draw.first) + i;
       if (indices) {
@@ -54,13 +74,24 @@ namespace dxvk {
         std::memcpy(&index, indices + i * draw.indexSize, draw.indexSize);
         if (draw.strip && index == restart) {
           stripLength = 0;
+          adjacencyIndex = 0;
           continue;
         }
         vertex = int64_t(index) + draw.baseVertex;
       }
+      if (draw.adjacency && (adjacencyIndex++ % 2))
+        continue;
       if (vertex < 0 || vertex > UINT32_MAX)
         return false;
-      if (draw.strip) {
+      if (draw.patchPoints) {
+        // A triangle fan measures the input control points before tessellation.
+        uint32_t controlPoint = i % draw.patchPoints;
+        if (!controlPoint)
+          previous[0] = uint32_t(vertex);
+        if (controlPoint >= 2 && (!visit(previous[0]) || !visit(previous[1]) || !visit(uint32_t(vertex))))
+          return false;
+        previous[1] = uint32_t(vertex);
+      } else if (draw.strip) {
         if (stripLength >= 2 && (!visit(previous[0]) || !visit(previous[1]) || !visit(uint32_t(vertex))))
           return false;
         previous[stripLength++ % 2] = uint32_t(vertex);
@@ -84,6 +115,7 @@ namespace dxvk {
     uint32_t drawTriangles = 0;
     D3D11QuadPrimitive primitive = D3D11QuadPrimitive::None;
     bool worldMeasured = false;
+    uint8_t topologyTag = 0;
 
     const char* reportSizeSuffix() const {
       if (!worldMeasured)

@@ -25,6 +25,7 @@ namespace dxvk {
     bool hasModel = true;
     double manualWorldSize = 0.0;
     double manualSplitSize = 0.0;
+    uint8_t topologyTag = 0;
 
     bool operator==(const D3D11QuadProfile& other) const;
   };
@@ -35,10 +36,11 @@ namespace dxvk {
       Sha1Hash geometry;
       uint32_t triangles;
       bool quad;
+      uint8_t topologyTag;
 
       bool operator==(const HiddenPlane& other) const {
         return shaders == other.shaders && geometry == other.geometry
-            && triangles == other.triangles && quad == other.quad;
+            && triangles == other.triangles && quad == other.quad && topologyTag == other.topologyTag;
       }
     };
 

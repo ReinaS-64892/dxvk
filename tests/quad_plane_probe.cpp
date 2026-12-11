@@ -199,8 +199,61 @@ static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
   std::filesystem::remove_all(root);
 }
 
+static void checkStagedPlane() {
+  D3D11QuadPlaneDraw draw;
+  draw.vertices = snapshot(std::vector<Point>{ {0,0,0}, {200,0,0}, {200,200,0}, {0,200,0} });
+  draw.stride = sizeof(Point);
+  draw.count = 6;
+  draw.indexSize = 2;
+  draw.indices = snapshot(std::vector<uint16_t>{ 0,1,2, 0,2,3 });
+  auto ordinary = probeQuadPlane(draw, Identity);
+  assert(ordinary && ordinary->topologyTag == 0 && ordinary->triangles == 2);
+
+  draw.geometryStage = true;
+  auto gs = probeQuadPlane(draw, nullptr);
+  assert(gs && gs->topologyTag && gs->triangles == 2 && gs->geometry != ordinary->geometry);
+
+  draw.adjacency = true;
+  draw.count = 12;
+  draw.indices = snapshot(std::vector<uint16_t>{ 0,3,1,3,2,1, 0,1,2,1,3,1 });
+  auto adjacency = probeQuadPlane(draw, nullptr);
+  assert(adjacency && adjacency->triangles == 2 && adjacency->geometry != gs->geometry);
+
+  draw.strip = true;
+  draw.count = 8;
+  draw.indices = snapshot(std::vector<uint16_t>{ 1,3,2,3,0,1,3,1 });
+  auto strip = probeQuadPlane(draw, nullptr);
+  assert(strip && strip->triangles == 2 && strip->topologyTag != adjacency->topologyTag);
+
+  draw.geometryStage = false;
+  draw.adjacency = false;
+  draw.strip = false;
+  draw.indexSize = 0;
+  draw.count = 4;
+  draw.patchPoints = 4;
+  auto patch = probeQuadPlane(draw, nullptr);
+  assert(patch && patch->triangles == 2 && patch->geometry != ordinary->geometry);
+
+  auto root = std::filesystem::temp_directory_path() /
+    ("dxvk-staged-plane-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  D3D11QuadProfileDirectory profiles(root);
+  D3D11QuadPair shaders = { Sha1Hash::compute(1u), Sha1Hash::compute(2u) };
+  std::error_code error;
+  assert(profiles.suggestPlane(shaders, *patch, 0, 0, error));
+  auto suggestion = std::filesystem::directory_iterator(root / "suggestion")->path();
+  auto verified = root / "verified-target" / suggestion.filename();
+  std::filesystem::rename(suggestion, verified);
+  auto live = profiles.read(error, true);
+  assert(live && live->verified.size() == 1 && live->verified[0].topologyTag == patch->topologyTag);
+  std::filesystem::rename(verified, root / "debug-hide" / verified.filename());
+  live = profiles.read(error);
+  assert(live && live->hiddenPlanes.size() == 1 && live->hiddenPlanes[0].topologyTag == patch->topologyTag);
+  std::filesystem::remove_all(root);
+}
+
 int main() {
   checkSuggestion(checkTiledPlane());
   checkStrip();
   checkUnityPrimitives();
+  checkStagedPlane();
 }

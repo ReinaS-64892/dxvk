@@ -295,14 +295,16 @@ namespace dxvk {
   std::optional<D3D11QuadPlaneMeasurement> probeQuadPlane(const D3D11QuadPlaneDraw& draw, const float* model) {
     bool worldMeasured = model && std::all_of(model, model + 16, [] (float value) { return std::isfinite(value); })
       && model[3] == 0 && model[7] == 0 && model[11] == 0 && model[15] == 1;
-    bool possibleQuad = !draw.strip && draw.count == D3D11QuadPlaneDraw::UnityQuadElements;
-    bool possiblePlane = !draw.strip && draw.count == D3D11QuadPlaneDraw::UnityPlaneElements;
+    bool triangleList = !draw.strip && !draw.adjacency && !draw.patchPoints;
+    bool possibleQuad = triangleList && draw.count == D3D11QuadPlaneDraw::UnityQuadElements;
+    bool possiblePlane = triangleList && draw.count == D3D11QuadPlaneDraw::UnityPlaneElements;
     if (!draw.stride
      || draw.count < 3 || draw.count > D3D11QuadPlaneDraw::MaxElements
+     || (draw.patchPoints && draw.patchPoints < 3) || !draw.maxTriangleCount()
      || (draw.indexSize && draw.indexSize != 2 && draw.indexSize != 4))
       return { };
 
-    uint32_t count = draw.strip ? draw.count : draw.count - draw.count % 3;
+    uint32_t count = draw.elementCount();
     const uint8_t* indices = nullptr;
     if (draw.indexSize) {
       uint64_t offset = uint64_t(draw.indexOffset) + uint64_t(draw.first) * draw.indexSize;
@@ -312,7 +314,7 @@ namespace dxvk {
     }
 
     std::vector<Position> positions;
-    positions.reserve(draw.strip ? size_t(count - 2) * 3 : count);
+    positions.reserve(size_t(draw.maxTriangleCount()) * 3);
     if (!visitPlaneVertices(draw, indices, [&] (uint32_t vertex) {
           uint64_t offset = uint64_t(draw.vertexOffset) + uint64_t(vertex) * draw.stride;
           auto data = draw.vertices.range(offset, sizeof(Position));
@@ -362,8 +364,12 @@ namespace dxvk {
       }
     }
 
-    if (primitive != D3D11QuadPrimitive::None || (worldMeasured ? result.span >= 100.0 : result.triangles != 0))
-      result.geometry = Sha1Hash::compute(positions.data(), positions.size() * sizeof(positions[0]));
+    result.topologyTag = draw.topologyTag();
+    if (primitive != D3D11QuadPrimitive::None || (worldMeasured ? result.span >= 100.0 : result.triangles != 0)) {
+      Sha1Data chunks[] = { { &result.topologyTag, sizeof(result.topologyTag) },
+                            { positions.data(), positions.size() * sizeof(positions[0]) } };
+      result.geometry = result.topologyTag ? Sha1Hash::compute(2, chunks) : Sha1Hash::compute(1, chunks + 1);
+    }
 
     return result;
   }
