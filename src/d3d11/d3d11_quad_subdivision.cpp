@@ -627,7 +627,8 @@ namespace dxvk {
   std::shared_ptr<uint8_t[]> D3D11QuadSubdivision::allocateSnapshot(size_t bytes) {
     auto budget = m_snapshotBytes;
     size_t used = budget->load(std::memory_order_relaxed);
-    size_t limit = m_analyzeFull ? 192u << 20 : m_analyze ? 64u << 20 : MaxSnapshotBytes;
+    size_t limit = m_analyzeFull || tracksVerifiedDistanceGeometry() ? 192u << 20
+      : m_analyze ? 64u << 20 : MaxSnapshotBytes;
     do {
       if (bytes > limit - used)
         return { };
@@ -657,7 +658,9 @@ namespace dxvk {
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
     constexpr UINT ReadOnlyFlags = GeometryFlags | D3D11_BIND_SHADER_RESOURCE;
     bool immutable = desc.Usage == D3D11_USAGE_IMMUTABLE && !(desc.BindFlags & ~GeometryFlags);
-    size_t defaultLimit = m_analyzeFull ? 16u << 20 : m_analyze ? 256u << 10 : MaxDefaultGeometryBufferBytes;
+    // A report can be approved after the application creates its source buffers.
+    size_t defaultLimit = m_analyzeFull || tracksVerifiedDistanceGeometry() ? 16u << 20
+      : m_analyze ? 256u << 10 : MaxDefaultGeometryBufferBytes;
     bool trackedDefault = (m_diagnostics || m_liveDirectories || m_analyze) && desc.Usage == D3D11_USAGE_DEFAULT
       && desc.ByteWidth <= defaultLimit && !(desc.BindFlags & ~ReadOnlyFlags);
     bool geometry = (immutable || trackedDefault) && (desc.BindFlags & GeometryFlags);
@@ -716,7 +719,8 @@ namespace dxvk {
     const auto& desc = *buffer.Desc();
     constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
 
-    bool geometry = (m_diagnostics || m_analyze) && (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
+    bool geometry = (m_diagnostics || m_analyze || tracksVerifiedDistanceGeometry())
+      && (desc.BindFlags & GeometryFlags) && !(desc.BindFlags & ~GeometryFlags);
     bool constant = (m_capturePair || m_liveDirectories || m_analyze) && desc.BindFlags == D3D11_BIND_CONSTANT_BUFFER;
 
     if (desc.Usage == D3D11_USAGE_DYNAMIC && !desc.MiscFlags && (geometry || constant)
@@ -738,8 +742,7 @@ namespace dxvk {
 
     // This host mapping belongs to the application's current buffer slice.
     // The application defines the bytes consumed by its shaders before drawing.
-    // Replacement profiles read only the validated matrix range. Other reads
-    // from mapped resources are for diagnostics.
+    // Replacement profiles read validated matrix and geometry ranges.
     return { static_cast<const uint8_t*>(buffer.GetMapPtr()), buffer.Desc()->ByteWidth };
   }
 

@@ -226,6 +226,10 @@ namespace dxvk {
     bool matchPlaneDraw(const D3D11QuadPlaneDraw& draw, const D3D11Buffer& vb, const D3D11Buffer* ib,
                         const D3D11QuadPair& shaders, bool verified);
 
+    bool tracksVerifiedDistanceGeometry() const {
+      return m_distance && m_liveDirectories;
+    }
+
     BufferData bufferData(const D3D11Buffer& buffer, uint64_t offset, size_t size) const;
 
     BufferData mappedBufferData(const D3D11Buffer& buffer) const;
