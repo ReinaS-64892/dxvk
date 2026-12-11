@@ -1,9 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "../util/sha1/sha1_util.h"
@@ -100,6 +102,22 @@ namespace dxvk {
       }
     }
     return true;
+  }
+
+  inline std::optional<std::pair<uint32_t, uint32_t>>
+  quadPlaneVertexRange(const D3D11QuadPlaneDraw& draw, const uint8_t* indices) {
+    if (draw.indexSize && !indices)
+      return std::nullopt;
+
+    uint32_t first = UINT32_MAX;
+    uint32_t last = 0;
+    if (!visitPlaneVertices(draw, indices, [&] (uint32_t vertex) {
+          first = std::min(first, vertex);
+          last = std::max(last, vertex);
+          return true;
+        }) || first > last)
+      return std::nullopt;
+    return std::make_pair(first, last);
   }
 
   enum class D3D11QuadPrimitive { None, Quad, Plane };

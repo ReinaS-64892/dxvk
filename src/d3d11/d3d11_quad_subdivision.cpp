@@ -122,10 +122,12 @@ namespace dxvk {
       VertexFields fields = { };
       std::optional<Sha1Hash> capturedVertices = std::nullopt;
       std::vector<InputStream> streams;
+      uint64_t readbackEpoch = 0;
 
       bool operator==(const PlanarKey& other) const {
         return draw == other.draw && shaders == other.shaders && fields == other.fields
-            && capturedVertices == other.capturedVertices && streams == other.streams;
+            && capturedVertices == other.capturedVertices && streams == other.streams
+            && readbackEpoch == other.readbackEpoch;
       }
     };
 
@@ -768,6 +770,96 @@ namespace dxvk {
       return { };
 
     return { buffer.m_quadData.get() + offset, size };
+  }
+
+
+  D3D11QuadPlaneDraw::Snapshot D3D11QuadSubdivision::readbackBuffer(
+          const Rc<DxvkDevice>& device, const D3D11Buffer& buffer, uint64_t begin, uint64_t end,
+          std::vector<ReadbackCopy>& copies, bool& pending) {
+    constexpr uint32_t MaxReadbackBytes = 1u << 20;
+    constexpr size_t MaxReadbacks = 16;
+    if (begin >= end || end > buffer.Desc()->ByteWidth || end - begin > MaxReadbackBytes)
+      return { };
+
+    if (auto snapshot = planeSnapshot(buffer, begin, end - begin);
+        snapshot.range(begin, end - begin))
+      return snapshot;
+
+    // Only track resources whose writes are observed by D3D11. External,
+    // sparse, stream-output and UAV writes cannot safely reuse a CPU copy.
+    const auto& desc = *buffer.Desc();
+    constexpr UINT GeometryFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER;
+    if (!(desc.BindFlags & GeometryFlags)
+     || (desc.BindFlags & ~(GeometryFlags | D3D11_BIND_SHADER_RESOURCE))
+     || (desc.Usage != D3D11_USAGE_IMMUTABLE && desc.Usage != D3D11_USAGE_DEFAULT)
+     || desc.MiscFlags || buffer.m_quadDataExternal.load(std::memory_order_relaxed))
+      return { };
+
+    // A 16-bit index range can begin or end on a half word.
+    const auto offset = uint32_t(begin) & ~3u;
+    const auto endOffset = std::min<uint64_t>(desc.ByteWidth, (end + 3u) & ~uint64_t(3u));
+    const auto size = uint32_t(endOffset - offset);
+    if (size > MaxReadbackBytes)
+      return { };
+
+    const auto cookie = buffer.GetCookie();
+    const auto revision = buffer.m_quadRevision.load(std::memory_order_relaxed);
+    const auto epoch = desc.Usage == D3D11_USAGE_IMMUTABLE ? 0u
+      : m_bufferEpoch.load(std::memory_order_relaxed);
+    for (const auto& entry : m_readbacks) {
+      if (entry->cookie != cookie || entry->revision != revision || entry->epoch != epoch
+       || entry->offset > begin || uint64_t(entry->offset) + entry->size < end)
+        continue;
+
+      if (!entry->ready->value()) {
+        pending = true;
+        return { };
+      }
+      auto* bytes = static_cast<const uint8_t*>(entry->staging->mapPtr(0));
+      return { std::shared_ptr<const uint8_t[]>(entry, bytes),
+               entry->offset, entry->offset + entry->size, entry->offset };
+    }
+
+    if (m_readbacks.size() >= MaxReadbacks) {
+      auto victim = std::find_if(m_readbacks.begin(), m_readbacks.end(), [] (const auto& entry) {
+        return entry.use_count() == 1 && entry->ready->value();
+      });
+      if (victim == m_readbacks.end()) {
+        pending = true;
+        return { };
+      }
+      m_readbacks.erase(victim);
+    }
+
+    try {
+      DxvkBufferCreateInfo info = { };
+      info.size = size;
+      info.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+      info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+      info.access = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+      auto staging = device->createBuffer(info,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+      if (!staging->mapPtr(0))
+        return { };
+
+      Rc<sync::Fence> ready(new sync::Fence());
+      m_readbacks.push_back(std::make_shared<Readback>(Readback {
+        cookie, revision, epoch, offset, size, staging, ready }));
+      try {
+        copies.push_back({ buffer.GetBuffer(), std::move(staging), std::move(ready), offset, size });
+      } catch (...) {
+        m_readbacks.pop_back();
+        throw;
+      }
+      pending = true;
+      if (!m_reportedReadback) {
+        m_reportedReadback = true;
+        Logger::info("D3D11 quad distance: queued asynchronous GPU geometry readback");
+      }
+    } catch (const std::bad_alloc&) {
+    } catch (const DxvkError&) {
+    }
+    return { };
   }
 
 
@@ -1615,7 +1707,8 @@ namespace dxvk {
 
   D3D11QuadSubdivision::DrawResult D3D11QuadSubdivision::prepareDraw(
           D3D11Device& device, const D3D11ContextState& state,
-          const VkDrawIndexedIndirectCommand& draw, bool statisticsActive, bool indexed) {
+          const VkDrawIndexedIndirectCommand& draw, bool statisticsActive, bool indexed,
+          std::vector<ReadbackCopy>& readbacks) {
     bool trianglePatch = m_distance && isTrianglePatchDraw(state);
     if (!trianglePatch && !m_analyze && m_liveDirectories && m_analysis && (state.gs || state.hs || state.ds))
       inspectPlane(state, draw, indexed, statisticsActive);
@@ -1900,6 +1993,54 @@ namespace dxvk {
       return BufferData { range.data, buffer.m_quadKnownEnd, buffer.m_quadKnownBegin };
     };
     uint32_t indexSize = indexed ? (ib.format == DXGI_FORMAT_R16_UINT ? 2u : 4u) : 0;
+    auto makeDraw = [&] {
+      D3D11QuadPlaneDraw source;
+      source.count = draw.indexCount;
+      source.strip = strip;
+      source.patchPoints = trianglePatch ? 3u : 0u;
+      source.first = draw.firstIndex;
+      source.baseVertex = draw.vertexOffset;
+      source.vertexOffset = vb.offset;
+      source.stride = quad.stride;
+      source.indexOffset = indexed ? ib.offset : 0;
+      source.indexSize = indexSize;
+      return source;
+    };
+
+    auto indexBegin = uint64_t(indexed ? ib.offset : 0u) + uint64_t(draw.firstIndex) * indexSize;
+    auto indexEnd = [&] (const D3D11QuadPlaneDraw& source) {
+      return indexBegin + uint64_t(source.elementCount()) * indexSize;
+    };
+
+    auto snapshotData = [] (const D3D11QuadPlaneDraw::Snapshot& snapshot) -> BufferData {
+      if (!snapshot.bytes)
+        return { };
+      return { snapshot.bytes.get() + (snapshot.begin - snapshot.storageOffset), snapshot.end, snapshot.begin };
+    };
+
+    constexpr uint32_t MaxReadbackElements = 4096;
+    auto vertexRange = [&] (const D3D11QuadPlaneDraw& source, const BufferData& indices)
+        -> std::optional<std::pair<uint32_t, uint32_t>> {
+      if (!source.elementCount() || source.elementCount() > MaxReadbackElements)
+        return std::nullopt;
+
+      const uint8_t* indexData = nullptr;
+      if (indexed) {
+        if (!indices.data || !indices.contains(indexBegin, indexEnd(source) - indexBegin))
+          return std::nullopt;
+        indexData = indices.data + (indexBegin - indices.first);
+      }
+
+      return quadPlaneVertexRange(source, indexData);
+    };
+
+    auto stageVertices = [&] (const D3D11Buffer& buffer, uint32_t offset, uint32_t stride,
+                             const std::pair<uint32_t, uint32_t>& range, bool& pending) {
+      return readbackBuffer(device.GetDXVKDevice(), buffer,
+        uint64_t(offset) + uint64_t(range.first) * stride,
+        uint64_t(offset) + (uint64_t(range.second) + 1u) * stride, readbacks, pending);
+    };
+
     bool buffered = planar || flexible || manual;
     if (!buffered) {
       auto vertices = known(*vb.buffer.ptr());
@@ -1909,6 +2050,24 @@ namespace dxvk {
         vertices = mappedBufferData(*vb.buffer.ptr());
       if (indexed && !indices.data)
         indices = mappedBufferData(*ib.buffer.ptr());
+      D3D11QuadPlaneDraw::Snapshot stagedVertices, stagedIndices;
+      if ((!vertices.data || (indexed && !indices.data)) && approved && m_distance) {
+        auto source = makeDraw();
+        bool pending = false;
+        if (indexed && (!indices.data || !indices.contains(indexBegin, indexEnd(source) - indexBegin))) {
+          stagedIndices = readbackBuffer(device.GetDXVKDevice(), *ib.buffer.ptr(),
+            indexBegin, indexEnd(source), readbacks, pending);
+          indices = snapshotData(stagedIndices);
+        }
+        if (!vertices.data) {
+          if (auto range = vertexRange(source, indices)) {
+            stagedVertices = stageVertices(*vb.buffer.ptr(), vb.offset, vb.stride, *range, pending);
+            vertices = snapshotData(stagedVertices);
+          }
+        }
+        if (pending)
+          return { };
+      }
       if (!vertices.data || (indexed && !indices.data))
         return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
 
@@ -1986,19 +2145,10 @@ namespace dxvk {
           return { buffer.m_quadData, buffer.m_quadKnownBegin, buffer.m_quadKnownEnd, 0 };
         };
 
-        D3D11QuadPlaneDraw source;
+        auto source = makeDraw();
         source.vertices = snapshot(*vb.buffer.ptr());
         if (indexed)
           source.indices = snapshot(*ib.buffer.ptr());
-        source.count = draw.indexCount;
-        source.strip = strip;
-        source.patchPoints = trianglePatch ? 3u : 0u;
-        source.first = draw.firstIndex;
-        source.baseVertex = draw.vertexOffset;
-        source.vertexOffset = vb.offset;
-        source.stride = quad.stride;
-        source.indexOffset = indexed ? ib.offset : 0;
-        source.indexSize = indexSize;
         bool smallPatchDraw = trianglePatch && source.elementCount() <= D3D11QuadPlaneDraw::UnityQuadElements;
         DistanceWorker::PlanarKey key = { { vb.buffer->GetCookie(), vb.buffer->m_quadRevision.load(std::memory_order_relaxed),
           indexed ? ib.buffer->GetCookie() : 0, indexed ? ib.buffer->m_quadRevision.load(std::memory_order_relaxed) : 0,
@@ -2012,9 +2162,9 @@ namespace dxvk {
         bool allStreamsKnown = packStreams ? std::all_of(job.streams.begin(), job.streams.end(), [] (const auto& stream) {
           return bool(stream.bytes);
         }) : bool(job.draw.vertices.bytes);
-        if (allStreamsKnown && (!indexed || job.draw.indices.bytes)) {
-          mesh = m_distance->get(device.GetDXVKDevice(), quad, view, evaluated, std::move(key), std::move(job));
-        } else if (sixPositions || smallPatchDraw) {
+        bool readable = allStreamsKnown && (!indexed || job.draw.indices.bytes);
+        bool captured = false;
+        if (!readable && (sixPositions || smallPatchDraw)) {
           if (!key.fields.count) {
             for (const auto& attribute : quad.attributes) {
               if (attribute.components)
@@ -2031,14 +2181,49 @@ namespace dxvk {
           streamData.reserve(key.streams.size());
           for (const auto& stream : key.streams)
             streamData.push_back(readableBuffer(*ia.vertexBuffers[stream.slot].buffer.ptr()));
-          bool readable = false;
-          mesh = m_distance->getCaptured(device.GetDXVKDevice(), quad, view, evaluated, readable,
-            std::move(key), std::move(job), vertices, indices, streamData);
-          if (!readable)
-            return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
-        } else {
-          return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
+
+          mesh = m_distance->getCaptured(device.GetDXVKDevice(), quad, view, evaluated, captured,
+            key, job, vertices, indices, streamData);
+          readable = captured;
         }
+
+        if (!readable && approved && job.draw.elementCount() <= MaxReadbackElements) {
+          bool pending = false;
+          if (indexed && !job.draw.indices.range(indexBegin, indexEnd(job.draw) - indexBegin)) {
+            job.draw.indices = readbackBuffer(device.GetDXVKDevice(), *ib.buffer.ptr(),
+              indexBegin, indexEnd(job.draw), readbacks, pending);
+          }
+
+          if (auto range = vertexRange(job.draw, snapshotData(job.draw.indices))) {
+            if (packStreams) {
+              for (size_t i = 0; i < key.streams.size(); i++) {
+                const auto& stream = key.streams[i];
+                auto begin = uint64_t(stream.offset) + uint64_t(range->first) * stream.sourceStride;
+                auto length = (uint64_t(range->second) - range->first + 1u) * stream.sourceStride;
+                if (!job.streams[i].range(begin, length))
+                  job.streams[i] = stageVertices(*ia.vertexBuffers[stream.slot].buffer.ptr(),
+                    stream.offset, stream.sourceStride, *range, pending);
+              }
+              readable = std::all_of(job.streams.begin(), job.streams.end(), [] (const auto& stream) {
+                return bool(stream.bytes);
+              });
+            } else {
+              auto begin = uint64_t(vb.offset) + uint64_t(range->first) * vb.stride;
+              auto length = (uint64_t(range->second) - range->first + 1u) * vb.stride;
+              if (!job.draw.vertices.range(begin, length))
+                job.draw.vertices = stageVertices(*vb.buffer.ptr(), vb.offset, vb.stride, *range, pending);
+              readable = bool(job.draw.vertices.bytes);
+            }
+            key.readbackEpoch = m_bufferEpoch.load(std::memory_order_relaxed);
+          }
+
+          if (pending)
+            return { };
+        }
+        if (!readable)
+          return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
+        if (!captured)
+          mesh = m_distance->get(device.GetDXVKDevice(), quad, view, evaluated, std::move(key), std::move(job));
       } else {
         mesh = m_distance->get(device.GetDXVKDevice(), quad, view, evaluated);
       }

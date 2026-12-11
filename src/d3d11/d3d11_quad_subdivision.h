@@ -11,6 +11,7 @@
 
 #include "../dxvk/dxvk_buffer.h"
 #include "../util/sha1/sha1_util.h"
+#include "../util/sync/sync_signal.h"
 #include "d3d11_quad_profiles.h"
 #include "d3d11_quad_plane_probe.h"
 
@@ -57,6 +58,14 @@ namespace dxvk {
       bool hidden = false;
     };
 
+    struct ReadbackCopy {
+      Rc<DxvkBuffer> source;
+      Rc<DxvkBuffer> staging;
+      Rc<sync::Fence> ready;
+      uint32_t offset;
+      uint32_t size;
+    };
+
     D3D11QuadSubdivision(const D3D11Options& options, uint64_t activationId);
     ~D3D11QuadSubdivision();
 
@@ -93,7 +102,8 @@ namespace dxvk {
     }
 
     DrawResult prepareDraw(D3D11Device& device, const D3D11ContextState& state,
-                           const VkDrawIndexedIndirectCommand& draw, bool statisticsActive, bool indexed = true);
+                           const VkDrawIndexedIndirectCommand& draw, bool statisticsActive, bool indexed,
+                           std::vector<ReadbackCopy>& readbacks);
 
   private:
 
@@ -109,6 +119,23 @@ namespace dxvk {
         return offset >= first && offset <= size && length <= size - offset;
       }
     };
+
+    struct Readback {
+      uint64_t cookie;
+      uint64_t revision;
+      uint64_t epoch;
+      uint32_t offset;
+      uint32_t size;
+      Rc<DxvkBuffer> staging;
+      Rc<sync::Fence> ready;
+    };
+
+    std::vector<std::shared_ptr<Readback>> m_readbacks;
+    bool m_reportedReadback = false;
+
+    D3D11QuadPlaneDraw::Snapshot readbackBuffer(const Rc<DxvkDevice>& device,
+      const D3D11Buffer& buffer, uint64_t begin, uint64_t end,
+      std::vector<ReadbackCopy>& copies, bool& pending);
 
     struct Attribute {
       uint32_t offset = 0;

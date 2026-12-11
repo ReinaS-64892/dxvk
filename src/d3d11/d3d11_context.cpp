@@ -3574,7 +3574,16 @@ namespace dxvk {
     if (subdivision->analyzesPlanes() && subdivision->inspectPlane(m_state, draw, indexed, statisticsActive))
       return true;
 
-    auto result = subdivision->prepareDraw(*m_parent, m_state, draw, statisticsActive, indexed);
+    std::vector<D3D11QuadSubdivision::ReadbackCopy> readbacks;
+    auto result = subdivision->prepareDraw(*m_parent, m_state, draw, statisticsActive, indexed, readbacks);
+    if (!readbacks.empty()) {
+      EmitCs([cCopies = std::move(readbacks)] (DxvkContext* ctx) {
+        for (const auto& copy : cCopies) {
+          ctx->copyBuffer(copy.staging, 0, copy.source, copy.offset, copy.size);
+          ctx->signal(copy.ready, 1u);
+        }
+      });
+    }
     if (result.hidden)
       return true;
 
