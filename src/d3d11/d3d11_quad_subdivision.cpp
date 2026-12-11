@@ -73,10 +73,12 @@ namespace dxvk {
       uint32_t offset;
       uint32_t stride;
       uint32_t packedOffset;
+      uint32_t sourceStride;
 
       bool operator==(const InputStream& other) const {
         return cookie == other.cookie && revision == other.revision && slot == other.slot
-            && offset == other.offset && stride == other.stride && packedOffset == other.packedOffset;
+            && offset == other.offset && stride == other.stride && packedOffset == other.packedOffset
+            && sourceStride == other.sourceStride;
       }
     };
 
@@ -215,7 +217,7 @@ namespace dxvk {
             uint32_t streamIndex = key.fields.streams[j];
             const auto& stream = key.streams[streamIndex];
             data = streams[streamIndex];
-            start = uint64_t(stream.offset) + uint64_t(vertex) * stream.stride + (field.offset - stream.packedOffset);
+            start = uint64_t(stream.offset) + uint64_t(vertex) * stream.sourceStride + (field.offset - stream.packedOffset);
           }
           if (!data.data || !data.contains(start, field.size))
             return { };
@@ -304,7 +306,7 @@ namespace dxvk {
               } else {
                 uint32_t streamIndex = entry.key->fields.streams[i];
                 const auto& stream = entry.key->streams[streamIndex];
-                uint64_t start = uint64_t(stream.offset) + uint64_t(vertex) * stream.stride + (field.offset - stream.packedOffset);
+                uint64_t start = uint64_t(stream.offset) + uint64_t(vertex) * stream.sourceStride + (field.offset - stream.packedOffset);
                 data = entry.source.streams[streamIndex].range(start, field.size);
               }
               if (!data)
@@ -1592,51 +1594,81 @@ namespace dxvk {
       return unsupported(&Counters::layoutUnsupported, "incompatible input layout or index buffer");
 
     const uint32_t attributeCount = layout->GetAttributeCount();
+    uint32_t position = layout->quadPositionAttribute;
+    uint32_t positionSlot = position < attributeCount ? layout->GetInput(position).attribute().binding : UINT32_MAX;
+    bool allowPacking = approved && m_distance;
+    constexpr uint32_t MaxStride = D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES;
     std::array<uint32_t, DxvkLimits::MaxNumVertexBindings> slots;
+    std::array<uint32_t, DxvkLimits::MaxNumVertexBindings> outputStrides;
     uint32_t slotCount = 0;
+    uint32_t unboundSlots = 0;
+    uint32_t constantSlots = 0;
+    bool compactStride = false;
     for (uint32_t i = 0; i < layout->GetBindingCount(); i++) {
       auto binding = layout->GetInput(attributeCount + i).binding();
       if (m_distance && binding.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE)
         continue;
       if (binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX)
         return unsupported(&Counters::layoutUnsupported, "unsupported vertex input rate");
-      slots[slotCount++] = binding.binding;
+
+      uint32_t slot = binding.binding;
+      const auto& buffer = ia.vertexBuffers[slot];
+      // These bindings are independent of the vertex index. Leave the original
+      // binding in place so a replacement draw still sees the same values.
+      if (!buffer.buffer || !buffer.stride) {
+        if (allowPacking && slot != positionSlot) {
+          if (buffer.buffer)
+            ++constantSlots;
+          else
+            ++unboundSlots;
+          continue;
+        }
+        return unsupported(&Counters::layoutUnsupported, !buffer.buffer
+          ? "missing position vertex buffer" : "zero stride on the position vertex buffer", layout, position, buffer.stride);
+      }
+
+      uint32_t stride = buffer.stride;
+      if (stride > MaxStride) {
+        if (!allowPacking)
+          return unsupported(&Counters::layoutUnsupported, "source vertex stride requires an approved distance report");
+        stride = align(binding.extent, 4u);
+        if (!stride || stride > MaxStride)
+          return unsupported(&Counters::layoutUnsupported, "vertex attributes do not fit in a replacement stream");
+        compactStride = true;
+      }
+      slots[slotCount] = slot;
+      outputStrides[slotCount++] = stride;
     }
 
     if (!slotCount)
       return unsupported(&Counters::layoutUnsupported, "missing per-vertex input stream");
-    bool multiStream = slotCount > 1;
-    if (multiStream && (!m_distance || !approved))
+    bool packStreams = slotCount > 1 || compactStride;
+    if (packStreams && !allowPacking)
       return unsupported(&Counters::layoutUnsupported, "multiple vertex streams require an approved distance report");
 
-    uint32_t vertexBinding = slots[0];
-    if (multiStream && layout->quadPositionAttribute < attributeCount)
-      vertexBinding = layout->GetInput(layout->quadPositionAttribute).attribute().binding;
+    uint32_t vertexBinding = packStreams && positionSlot != UINT32_MAX ? positionSlot : slots[0];
     const auto& vb = ia.vertexBuffers[vertexBinding];
 
     Quad quad;
     std::vector<DistanceWorker::InputStream> streams;
-    if (multiStream)
+    if (packStreams)
       streams.reserve(slotCount);
     std::array<uint8_t, DxvkLimits::MaxNumVertexBindings> streamIndices = { };
     std::array<bool, DxvkLimits::MaxNumVertexBindings> perVertex = { };
     for (uint32_t i = 0; i < slotCount; i++) {
       uint32_t slot = slots[i];
       const auto& buffer = ia.vertexBuffers[slot];
-      if (!buffer.buffer || !buffer.stride || buffer.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
-        return unsupported(&Counters::layoutUnsupported, "missing vertex buffer or unsupported stride");
-
       perVertex[slot] = true;
-      if (multiStream) {
+      if (packStreams) {
         streamIndices[slot] = uint8_t(i);
         quad.stride = align(quad.stride, 16u);
         streams.push_back({ buffer.buffer->GetCookie(), buffer.buffer->m_quadRevision.load(std::memory_order_relaxed),
-          slot, buffer.offset, buffer.stride, quad.stride });
+          slot, buffer.offset, outputStrides[i], quad.stride, buffer.stride });
       }
-      quad.stride += buffer.stride;
+      quad.stride += outputStrides[i];
     }
 
-    bool flexible = multiStream;
+    bool flexible = packStreams;
     auto mayCopyAttributes = [&] {
       flexible = approved && m_distance;
       return flexible;
@@ -1689,7 +1721,7 @@ namespace dxvk {
 
       fields.requireUnitW = xyz.format == VK_FORMAT_R32G32B32A32_SFLOAT && transform && transform->usesPositionW;
       quad.attributes = { };
-      quad.attributes[0] = { xyz.offset + (multiStream ? streams[streamIndices[xyz.binding]].packedOffset : 0), 3 };
+      quad.attributes[0] = { xyz.offset + (packStreams ? streams[streamIndices[xyz.binding]].packedOffset : 0), 3 };
       auto overlaps = [] (uint32_t a, uint32_t aSize, uint32_t b, uint32_t bSize) {
         return a < b + bSize && b < a + aSize;
       };
@@ -1702,7 +1734,7 @@ namespace dxvk {
         if (!size || input.offset > stride || size > stride - input.offset)
           return unsupported(&Counters::attributesUnsupported, "per-vertex attribute extends past the stride", layout, i, stride);
         uint32_t streamIndex = streamIndices[input.binding];
-        uint32_t packedOffset = multiStream ? streams[streamIndex].packedOffset : 0;
+        uint32_t packedOffset = packStreams ? streams[streamIndex].packedOffset : 0;
         bool interpolate = input.format == VK_FORMAT_R32_SFLOAT || input.format == VK_FORMAT_R32G32_SFLOAT
           || input.format == VK_FORMAT_R32G32B32_SFLOAT || input.format == VK_FORMAT_R32G32B32A32_SFLOAT;
         if (interpolate && i != position) {
@@ -1834,7 +1866,7 @@ namespace dxvk {
         job.streams.reserve(key.streams.size());
         for (const auto& stream : key.streams)
           job.streams.push_back(snapshot(*ia.vertexBuffers[stream.slot].buffer.ptr()));
-        bool allStreamsKnown = multiStream ? std::all_of(job.streams.begin(), job.streams.end(), [] (const auto& stream) {
+        bool allStreamsKnown = packStreams ? std::all_of(job.streams.begin(), job.streams.end(), [] (const auto& stream) {
           return bool(stream.bytes);
         }) : bool(job.draw.vertices.bytes);
         if (allStreamsKnown && (!indexed || job.draw.indices.bytes)) {
@@ -1878,7 +1910,9 @@ namespace dxvk {
           m_reportedDistancePairs.push_back(pair);
           Logger::info(str::format("D3D11 quad distance: using ", mesh.indexCount / 3, " triangles, VS ", vs.toString(),
             ", PS ", ps.toString(), view.local ? ", local-coordinate subdivision" : "",
-            mesh.streams ? str::format(", vertex streams ", mesh.streams->size()) : ""));
+            mesh.streams ? str::format(", vertex streams ", mesh.streams->size()) : "",
+            unboundSlots || constantSlots ? str::format(", kept ", unboundSlots, " unbound and ",
+              constantSlots, " zero-stride vertex slots") : ""));
         }
       }
       return { std::move(mesh), false };

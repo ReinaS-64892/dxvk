@@ -3588,7 +3588,8 @@ namespace dxvk {
       DxvkBufferSlice original;
       DxvkBufferSlice replacement;
       uint32_t slot;
-      uint32_t stride;
+      uint32_t originalStride;
+      uint32_t replacementStride;
     };
     std::vector<SavedStream> streams;
     if (mesh.streams) {
@@ -3596,7 +3597,7 @@ namespace dxvk {
       for (const auto& stream : *mesh.streams) {
         const auto& binding = m_state.ia.vertexBuffers[stream.slot];
         streams.push_back({ binding.buffer->GetBufferSlice(binding.offset),
-          mesh.vertices.subSlice(stream.offset, stream.length), stream.slot, stream.stride });
+          mesh.vertices.subSlice(stream.offset, stream.length), stream.slot, binding.stride, stream.stride });
       }
     }
     EmitCs([
@@ -3614,7 +3615,7 @@ namespace dxvk {
         ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cMesh.vertices), cStride);
       else
         for (auto& stream : cStreams)
-          ctx->bindVertexBuffer(stream.slot, std::move(stream.replacement), stream.stride);
+          ctx->bindVertexBuffer(stream.slot, std::move(stream.replacement), stream.replacementStride);
       ctx->bindIndexBuffer(Forwarder::move(cMesh.indices), cMesh.indexType);
       if (cStrip)
         ctx->setInputAssemblyState(DxvkInputAssemblyState(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false));
@@ -3627,7 +3628,7 @@ namespace dxvk {
         ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cVertex), cStride);
       else
         for (auto& stream : cStreams)
-          ctx->bindVertexBuffer(stream.slot, std::move(stream.original), stream.stride);
+          ctx->bindVertexBuffer(stream.slot, std::move(stream.original), stream.originalStride);
     });
     return true;
   }
