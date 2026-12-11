@@ -101,11 +101,11 @@ namespace dxvk {
       worker.join();
     }
 
-    Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const View& view) {
-      return get(device, quad, view, std::nullopt, PlanarSource());
+    Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const View& view, bool& evaluated) {
+      return get(device, quad, view, evaluated, std::nullopt, PlanarSource());
     }
 
-    Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const View& view,
+    Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const View& view, bool& evaluated,
              std::optional<PlanarKey> key, PlanarSource source) {
       std::unique_lock lock(mutex, std::try_to_lock);
       if (!lock)
@@ -114,6 +114,7 @@ namespace dxvk {
       for (auto& entry : cache) {
         if (entry->key == key && entry->view == view && entry->quad == quad) {
           entry->lastUse = ++serial;
+          evaluated = !entry->pending;
           return entry->mesh;
         }
       }
@@ -532,7 +533,7 @@ namespace dxvk {
   bool D3D11QuadSubdivision::readQuad(
           Quad& quad, BufferData vertices, uint32_t vertexOffset,
           BufferData indices, uint32_t indexOffset,
-          uint32_t indexSize, const VkDrawIndexedIndirectCommand& draw) {
+          uint32_t indexSize, const VkDrawIndexedIndirectCommand& draw, bool distance) {
     uint64_t firstByte = uint64_t(indexOffset) + uint64_t(draw.firstIndex) * indexSize;
 
     if (indexSize && !indices.contains(firstByte, 6 * indexSize))
@@ -544,7 +545,7 @@ namespace dxvk {
       int64_t vertex = int64_t(draw.firstIndex) + i;
       if (indexSize) {
         uint32_t index = 0;
-        std::memcpy(&index, indices.data + firstByte + i * indexSize, indexSize);
+        std::memcpy(&index, indices.data + (firstByte - indices.first) + i * indexSize, indexSize);
         vertex = int64_t(index) + draw.vertexOffset;
       }
 
@@ -566,7 +567,7 @@ namespace dxvk {
         if (!vertices.contains(offset, bytes))
           return false;
 
-        std::memcpy(&values[AttributeStarts[a]], vertices.data + offset, bytes);
+        std::memcpy(&values[AttributeStarts[a]], vertices.data + (offset - vertices.first), bytes);
       }
 
       float x = bitCast<float>(values[0]);
@@ -576,7 +577,7 @@ namespace dxvk {
       if (!isNear(x, corner & 1 ? 0.5f : -0.5f)
        || !isNear(y, corner & 2 ? 0.5f : -0.5f)
        || !isNear(bitCast<float>(values[2]), 0.0f)
-       || (quad.attributes[1].components && (!isNear(bitCast<float>(values[3]), float(corner & 1))
+       || (!distance && quad.attributes[1].components && (!isNear(bitCast<float>(values[3]), float(corner & 1))
                                          || !isNear(bitCast<float>(values[4]), float(corner >> 1)))))
         return false;
 
@@ -591,13 +592,15 @@ namespace dxvk {
     if (std::find(cornerIndices.begin(), cornerIndices.end(), -1) != cornerIndices.end())
       return false;
 
-    // Normals and tangents must be constant. Preserve their bit patterns.
-    for (uint32_t i = 5; i < quad.values[0].size(); i++) {
+    // The fixed grid assumes unit UVs and constant normals and tangents.
+    // Distance subdivision interpolates the source triangles instead.
+    for (uint32_t i = distance ? 3 : 5; i < quad.values[0].size(); i++) {
       if (!std::isfinite(bitCast<float>(quad.values[0][i])))
         return false;
 
       for (uint32_t corner = 1; corner < 4; corner++) {
-        if (quad.values[corner][i] != quad.values[0][i])
+        if (!std::isfinite(bitCast<float>(quad.values[corner][i]))
+         || (!distance && quad.values[corner][i] != quad.values[0][i]))
           return false;
       }
     }
@@ -1026,6 +1029,7 @@ namespace dxvk {
           }
           std::sort(m_planarDrawCounts.begin(), m_planarDrawCounts.end());
           m_reportedDistancePairs.clear();
+          m_reportedDistanceSkips.clear();
         }
         m_liveProfiles = std::move(profiles);
         m_reportedHiddenQuad = false;
@@ -1267,31 +1271,43 @@ namespace dxvk {
 
     count(&Counters::candidates);
 
-    auto unsupported = [&] (uint64_t Counters::*reason) {
-      count(reason);
-      return DrawResult();
-    };
-
-    if (draw.instanceCount != 1 || draw.firstInstance != 0) {
-      count(&Counters::instanced);
+    if (!state.vs || !state.ps)
       return { };
-    }
-
-    const auto& ia = state.ia;
-
-    if (ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
-     || !state.vs || !state.ps || state.hs || state.ds || state.gs
-     || statisticsActive || state.om.minUav < state.om.maxUav
-     || state.instances[D3D11ShaderType::eVertex].instanceCount
-     || state.instances[D3D11ShaderType::ePixel].instanceCount
-     || std::any_of(state.so.targets.begin(), state.so.targets.end(), [] (const auto& target) { return target.buffer != nullptr; })
-     || (state.rs.state && state.rs.state->Desc().FillMode != D3D11_FILL_SOLID))
-      return unsupported(&Counters::unsupported);
 
     const auto& vs = state.vs->quadDigest;
     const auto& ps = state.ps->quadDigest;
     D3D11QuadPair pair = { vs, ps };
     refreshLiveProfiles();
+
+    auto sameDraw = [&] (const Profile& report) {
+      return report.shaders == pair && report.triangles == draw.indexCount / 3;
+    };
+    bool reviewed = m_liveProfiles
+      && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), sameDraw);
+
+    auto unsupported = [&] (uint64_t Counters::*reason, std::string_view message) {
+      count(reason);
+      std::pair entry = { pair, message };
+      if (reviewed && m_distance && m_reportedDistanceSkips.size() < MaxReportedPairs
+       && std::find(m_reportedDistanceSkips.begin(), m_reportedDistanceSkips.end(), entry) == m_reportedDistanceSkips.end()) {
+        m_reportedDistanceSkips.push_back(entry);
+        Logger::info(str::format("D3D11 quad distance: skipped verified draw, ", message,
+          ", VS ", vs.toString(), ", PS ", ps.toString()));
+      }
+      return DrawResult();
+    };
+
+    if (!draw.instanceCount || (!m_distance && (draw.instanceCount != 1 || draw.firstInstance)))
+      return unsupported(&Counters::instanced, "unsupported instance count or base instance");
+
+    const auto& ia = state.ia;
+    if (ia.primitiveTopology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+     || state.hs || state.ds || state.gs || statisticsActive || state.om.minUav < state.om.maxUav
+     || state.instances[D3D11ShaderType::eVertex].instanceCount
+     || state.instances[D3D11ShaderType::ePixel].instanceCount
+     || std::any_of(state.so.targets.begin(), state.so.targets.end(), [] (const auto& target) { return target.buffer != nullptr; })
+     || (state.rs.state && state.rs.state->Desc().FillMode != D3D11_FILL_SOLID))
+      return unsupported(&Counters::unsupported, "unsupported pipeline state");
 
     auto contains = [&] (const auto& pairs) {
       return std::find(pairs.begin(), pairs.end(), pair) != pairs.end();
@@ -1304,11 +1320,14 @@ namespace dxvk {
 
     const auto& transform = state.vs->quadTransform;
     auto matchesDraw = [&] (const Profile& report) {
-      return transform && report.shaders == pair && report.triangles == draw.indexCount / 3
+      return transform && sameDraw(report)
           && transform->model.slot == report.slot && transform->model.firstRegister * 16u == report.byteOffset;
     };
-    bool approved = !hide && m_liveProfiles
+    bool approved = !hide && reviewed
       && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), matchesDraw);
+    if (reviewed && !hide && !approved)
+      return unsupported(&Counters::matrixUnknown, transform
+        ? "model binding differs from report" : "world-to-clip transform unrecognized");
     bool planar = approved && m_distance
       && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& report) {
            return !report.quad && matchesDraw(report);
@@ -1319,63 +1338,81 @@ namespace dxvk {
     auto* layout = ia.inputLayout.ptr();
     const auto& ib = ia.indexBuffer;
 
-    if (!layout || layout->GetBindingCount() != 1u || layout->quadSignature != state.vs->quadSignature
+    if (!layout || layout->quadSignature != state.vs->quadSignature
      || (indexed && (!ib.buffer || (ib.format != DXGI_FORMAT_R16_UINT && ib.format != DXGI_FORMAT_R32_UINT))))
-      return unsupported(&Counters::layoutUnsupported);
+      return unsupported(&Counters::layoutUnsupported, "incompatible input layout or index buffer");
 
-    auto binding = layout->GetInput(layout->GetAttributeCount()).binding();
-    const auto& vb = ia.vertexBuffers[binding.binding];
+    const uint32_t attributeCount = layout->GetAttributeCount();
+    uint32_t vertexBinding = UINT32_MAX;
+    for (uint32_t i = 0; i < layout->GetBindingCount(); i++) {
+      auto binding = layout->GetInput(attributeCount + i).binding();
+      if (m_distance && binding.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE)
+        continue;
 
-    if (binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX || !vb.buffer
-     || !vb.stride || vb.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
-      return unsupported(&Counters::layoutUnsupported);
+      if (binding.inputRate != VK_VERTEX_INPUT_RATE_VERTEX || vertexBinding != UINT32_MAX)
+        return unsupported(&Counters::layoutUnsupported, "multiple vertex streams or unsupported input rate");
+      vertexBinding = binding.binding;
+    }
+
+    if (vertexBinding == UINT32_MAX)
+      return unsupported(&Counters::layoutUnsupported, "missing per-vertex input stream");
+
+    const auto& vb = ia.vertexBuffers[vertexBinding];
+    if (!vb.buffer || !vb.stride || vb.stride > D3D11_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)
+      return unsupported(&Counters::layoutUnsupported, "missing vertex buffer or unsupported stride");
 
     Quad quad;
     quad.stride = vb.stride;
 
     for (uint32_t i = 0; i < layout->GetAttributeCount(); i++) {
+      auto attr = layout->GetInput(i).attribute();
+      if (attr.binding != vertexBinding)
+        continue;
       auto semantic = layout->quadAttributes[i];
 
       if (semantic == D3D11QuadAttribute::Unsupported)
-        return unsupported(&Counters::attributesUnsupported);
+        return unsupported(&Counters::attributesUnsupported, "unsupported per-vertex attribute format or layout");
 
       size_t a = size_t(semantic) - 1;
-      auto attr = layout->GetInput(i).attribute();
       uint32_t extent = attr.offset + AttributeComponents[a] * sizeof(float);
 
-      if (quad.attributes[a].components || attr.binding != binding.binding || extent > vb.stride)
-        return unsupported(&Counters::attributesUnsupported);
+      if (quad.attributes[a].components || extent > vb.stride)
+        return unsupported(&Counters::attributesUnsupported, "unsupported per-vertex attribute format or layout");
 
       for (const auto& existing : quad.attributes) {
         if (existing.components && attr.offset < existing.offset + existing.components * sizeof(float)
          && existing.offset < extent)
-          return unsupported(&Counters::attributesUnsupported);
+          return unsupported(&Counters::attributesUnsupported, "unsupported per-vertex attribute format or layout");
       }
 
       quad.attributes[a] = { attr.offset, AttributeComponents[a] };
     }
 
     if (!quad.attributes[0].components)
-      return unsupported(&Counters::attributesUnsupported);
+      return unsupported(&Counters::attributesUnsupported, "unsupported per-vertex attribute format or layout");
 
     uint32_t indexSize = indexed ? (ib.format == DXGI_FORMAT_R16_UINT ? 2u : 4u) : 0;
     if (!planar) {
-      auto vertices = bufferData(*vb.buffer.ptr(), 0, vb.buffer->Desc()->ByteWidth);
-      auto indices = indexed ? bufferData(*ib.buffer.ptr(), 0, ib.buffer->Desc()->ByteWidth) : BufferData();
+      auto known = [&] (const D3D11Buffer& buffer) {
+        auto range = bufferData(buffer, buffer.m_quadKnownBegin, 1);
+        return BufferData { range.data, buffer.m_quadKnownEnd, buffer.m_quadKnownBegin };
+      };
+      auto vertices = known(*vb.buffer.ptr());
+      auto indices = indexed ? known(*ib.buffer.ptr()) : BufferData();
       bool mapped = !vertices.data || (indexed && !indices.data);
       if (!vertices.data)
         vertices = mappedBufferData(*vb.buffer.ptr());
       if (indexed && !indices.data)
         indices = mappedBufferData(*ib.buffer.ptr());
       if (!vertices.data || (indexed && !indices.data))
-        return unsupported(&Counters::dataUnknown);
+        return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
 
-      if (!readQuad(quad, vertices, vb.offset, indices, indexed ? ib.offset : 0, indexSize, draw))
-        return unsupported(&Counters::shapeMismatch);
+      if (!readQuad(quad, vertices, vb.offset, indices, indexed ? ib.offset : 0, indexSize, draw, approved && m_distance))
+        return unsupported(&Counters::shapeMismatch, "source triangles or vertex attributes failed validation");
 
       count(&Counters::quads);
       if (m_diagnostics && indexed)
-        reportQuad(state, binding.binding, mapped, false);
+        reportQuad(state, vertexBinding, mapped, false);
       analyzeConstants(state);
 
       if (!approved || (!m_distance && !m_cellSize && !m_subdivisions))
@@ -1389,7 +1426,7 @@ namespace dxvk {
       if (std::none_of(reports.begin(), reports.end(), [&] (const Profile& report) {
             return report.quad && report.geometry == geometry && matchesDraw(report);
           }))
-        return unsupported(&Counters::profileMismatch);
+        return unsupported(&Counters::profileMismatch, "source geometry hash differs from report");
     }
 
     const auto& model = transform->model;
@@ -1402,8 +1439,7 @@ namespace dxvk {
 
     if (!cbv.buffer || cbv.buffer->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER
      || modelOffset + sizeof(matrix) > cbBytes) {
-      count(&Counters::matrixUnknown);
-      return { };
+      return unsupported(&Counters::matrixUnknown, "model matrix unavailable or invalid");
     }
 
     auto bytes = bufferData(*cbv.buffer.ptr(), offset, sizeof(matrix));
@@ -1419,16 +1455,14 @@ namespace dxvk {
     }
 
     if (!bytes.data) {
-      count(&Counters::matrixUnknown);
-      return { };
+      return unsupported(&Counters::matrixUnknown, "model matrix unavailable or invalid");
     }
 
     std::memcpy(matrix, bytes.data, sizeof(matrix));
     double scale = planar ? 0.0 : worldScale(matrix);
 
     if (!planar && scale < 0) {
-      count(&Counters::matrixUnknown);
-      return { };
+      return unsupported(&Counters::matrixUnknown, "model matrix unavailable or invalid");
     }
 
     if (!planar && scale < 100) {
@@ -1442,7 +1476,7 @@ namespace dxvk {
       uint64_t projectionOffset = uint64_t(projection.firstRegister) * 16u;
       if (!projectionBinding.buffer || projectionBinding.buffer->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER
        || projectionOffset + sizeof(matrix) > uint64_t(projectionBinding.constantBound) * 16u)
-        return unsupported(&Counters::matrixUnknown);
+        return unsupported(&Counters::matrixUnknown, "projection constants unavailable");
 
       projectionOffset += uint64_t(projectionBinding.constantOffset) * 16u;
       auto data = bufferData(*projectionBinding.buffer.ptr(), projectionOffset, sizeof(matrix));
@@ -1452,15 +1486,16 @@ namespace dxvk {
           data = { mapped.data + projectionOffset, sizeof(matrix) };
       }
       if (!data.data)
-        return unsupported(&Counters::matrixUnknown);
+        return unsupported(&Counters::matrixUnknown, "projection constants unavailable");
 
       float projectionMatrix[16];
       std::memcpy(projectionMatrix, data.data, sizeof(projectionMatrix));
       auto view = readQuadDistanceView(matrix, projectionMatrix);
       if (!view)
-        return unsupported(&Counters::matrixUnknown);
+        return unsupported(&Counters::matrixUnknown, "camera position could not be recovered from projection");
 
       Mesh mesh;
+      bool evaluated = false;
       if (planar) {
         auto snapshot = [&] (const D3D11Buffer& buffer) -> D3D11QuadPlaneDraw::Snapshot {
           if (!bufferData(buffer, buffer.m_quadKnownBegin, 1).data)
@@ -1473,7 +1508,7 @@ namespace dxvk {
         if (indexed)
           source.indices = snapshot(*ib.buffer.ptr());
         if (!source.vertices.bytes || (indexed && !source.indices.bytes))
-          return unsupported(&Counters::dataUnknown);
+          return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
         source.count = draw.indexCount;
         source.first = draw.firstIndex;
         source.baseVertex = draw.vertexOffset;
@@ -1485,14 +1520,16 @@ namespace dxvk {
           indexed ? ib.buffer->GetCookie() : 0, indexed ? ib.buffer->m_quadRevision.load(std::memory_order_relaxed) : 0,
           draw.firstIndex, draw.indexCount, uint32_t(draw.vertexOffset), vb.offset,
           (uint64_t(indexSize) << 32) | source.indexOffset, m_liveProfileRevision }, pair };
-        mesh = m_distance->get(device.GetDXVKDevice(), quad, *view, key,
+        mesh = m_distance->get(device.GetDXVKDevice(), quad, *view, evaluated, key,
           { std::move(source), m_liveProfiles, model.slot, modelOffset });
       } else {
-        mesh = m_distance->get(device.GetDXVKDevice(), quad, *view);
+        mesh = m_distance->get(device.GetDXVKDevice(), quad, *view, evaluated);
       }
+      if (evaluated && !mesh.indexCount)
+        return unsupported(&Counters::meshUnavailable, "worker produced no mesh for the current distance cell");
       if (mesh.indexCount) {
         count(&Counters::replaced);
-        mesh.slot = binding.binding;
+        mesh.slot = vertexBinding;
         if (m_reportedDistancePairs.size() < MaxReportedPairs
          && std::find(m_reportedDistancePairs.begin(), m_reportedDistancePairs.end(), pair) == m_reportedDistancePairs.end()) {
           m_reportedDistancePairs.push_back(pair);
@@ -1520,7 +1557,7 @@ namespace dxvk {
           ", mapped matrix ", mappedMatrix, ", longest grid side ", scale / subdivisions, " m"));
 
       count(&Counters::replaced);
-      mesh.slot = binding.binding;
+      mesh.slot = vertexBinding;
     } else {
       count(&Counters::meshUnavailable);
     }

@@ -5,6 +5,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <memory>
 #include <vector>
 
@@ -91,9 +92,10 @@ namespace dxvk {
     struct BufferData {
       const uint8_t* data = nullptr;
       size_t size = 0;
+      size_t first = 0;
 
       bool contains(uint64_t offset, size_t length) const {
-        return offset <= size && length <= size - offset;
+        return offset >= first && offset <= size && length <= size - offset;
       }
     };
 
@@ -165,6 +167,7 @@ namespace dxvk {
     uint32_t m_captureDevice = 0;
     uint64_t m_captureSamples = 0;
     std::vector<D3D11QuadPair> m_reportedDistancePairs;
+    std::vector<std::pair<D3D11QuadPair, std::string_view>> m_reportedDistanceSkips;
     std::unique_ptr<D3D11QuadAnalysis> m_analysis;
     std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;
     std::vector<uint32_t> m_planarDrawCounts;
@@ -217,7 +220,7 @@ namespace dxvk {
     static bool readQuad(Quad& quad,
                          BufferData vertices, uint32_t vertexOffset,
                          BufferData indices, uint32_t indexOffset,
-                         uint32_t indexSize, const VkDrawIndexedIndirectCommand& draw);
+                         uint32_t indexSize, const VkDrawIndexedIndirectCommand& draw, bool distance = false);
 
     static double worldScale(const float (&matrix)[16]);
 

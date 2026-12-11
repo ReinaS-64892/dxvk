@@ -3588,12 +3588,14 @@ namespace dxvk {
       cMesh = std::move(mesh),
       cVertex = vb.buffer->GetBufferSlice(vb.offset),
       cIndex = ib.buffer ? ib.buffer->GetBufferSlice(ib.offset) : DxvkBufferSlice(),
+      cInstances = draw.instanceCount,
+      cFirstInstance = draw.firstInstance,
       cStride = vb.stride,
       cIndexType = ib.format == DXGI_FORMAT_R16_UINT ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32
     ] (DxvkContext* ctx) mutable {
       ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cMesh.vertices), cStride);
       ctx->bindIndexBuffer(Forwarder::move(cMesh.indices), cMesh.indexType);
-      VkDrawIndexedIndirectCommand replacement = { cMesh.indexCount, 1u, 0u, 0, 0u };
+      VkDrawIndexedIndirectCommand replacement = { cMesh.indexCount, cInstances, 0u, 0, cFirstInstance };
       ctx->drawIndexed(1u, &replacement);
       ctx->bindIndexBuffer(Forwarder::move(cIndex), cIndexType);
       ctx->bindVertexBuffer(cMesh.slot, Forwarder::move(cVertex), cStride);
