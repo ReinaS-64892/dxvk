@@ -24,7 +24,6 @@ namespace dxvk {
     uint32_t planarTriangles = 0;
     bool hasModel = true;
     double manualWorldSize = 0.0;
-    double manualSplitSize = 0.0;
     uint8_t topologyTag = 0;
 
     bool operator==(const D3D11QuadProfile& other) const;

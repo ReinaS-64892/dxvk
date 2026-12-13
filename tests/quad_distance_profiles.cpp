@@ -14,23 +14,21 @@ using Point = std::array<float, 3>;
 using Component = D3D11QuadDistanceGeometry::Component;
 
 static void testDistance() {
-  const D3D11QuadDistanceView view = { { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }, { 0,0,0 } };
-  const float projection[] = { 2,0,0,0, 0,3,0,0, 0.25f,0.5f,1,1, -86,-78,-9,-8 };
-  const auto camera = readQuadDistanceView(view.model.data(), projection);
-  assert((camera && camera->eye == D3D11QuadDistancePoint{ 40,24,8 }));
-  assert(!readQuadDistanceView(view.model.data(), view.model.data()));
   for (const auto [origin, extent, limit] : { std::array{ 0.f, 64.f, 10.f },
        std::array{ 550.f, 256.f, 100.f },
        std::array{ 7000.f, 1300.f, 1000.f }, std::array{ 70000.f, 13000.f, 10000.f } }) {
     D3D11QuadDistanceGeometry geometry;
-    geometry.positions = { Point{origin,0,0}, Point{origin + extent,0,0}, Point{origin,0,extent} };
+    const D3D11QuadDistanceSpace space = { std::array<float, 16> {
+      1,0,0,0, 0,1,0,0, 0,0,1,0, origin,0,0,1,
+    } };
+    geometry.positions = { Point{0,0,0}, Point{extent,0,0}, Point{0,0,extent} };
     geometry.stride = sizeof(Point);
     geometry.fields = { { 0, sizeof(Point), Component::Float32 } };
     geometry.vertices.resize(3 * geometry.stride);
     std::memcpy(geometry.vertices.data(), geometry.positions.data(), geometry.vertices.size());
 
     double longest = 0;
-    auto generated = subdivideQuadByDistance(geometry, view, [&] (const D3D11QuadDistanceMesh& mesh) {
+    auto generated = subdivideQuadByDistance(geometry, space, [&] (const D3D11QuadDistanceMesh& mesh) {
       for (size_t i = 0; i < mesh.indices.size(); i += 3) {
         Point triangle[3];
         for (size_t j = 0; j < 3; j++)
@@ -48,7 +46,9 @@ static void testDistance() {
 }
 
 static void testSharedDiagonal() {
-  const D3D11QuadDistanceView view = { { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }, { 0,0,0 } };
+  const D3D11QuadDistanceSpace space = { std::array<float, 16> {
+    1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,
+  } };
   const Point a = { 0,0,0 }, b = { 512,0,0 }, c = { 0,0,512 }, d = { 512,0,512 };
   D3D11QuadDistanceGeometry geometry;
   geometry.positions = { a, b, c, b, d, c };
@@ -58,7 +58,7 @@ static void testSharedDiagonal() {
   std::memcpy(geometry.vertices.data(), geometry.positions.data(), geometry.vertices.size());
 
   std::map<std::array<Point, 2>, unsigned> diagonal;
-  assert(subdivideQuadByDistance(geometry, view, [&] (const D3D11QuadDistanceMesh& mesh) {
+  assert(subdivideQuadByDistance(geometry, space, [&] (const D3D11QuadDistanceMesh& mesh) {
     for (size_t i = 0; i < mesh.indices.size(); i += 3) {
       Point points[3];
       for (size_t j = 0; j < 3; j++) {
@@ -80,35 +80,31 @@ static void testSharedDiagonal() {
     assert(edge.second == 2);
 }
 
-static void testManualLocalSize() {
-  D3D11QuadDistanceGeometry geometry;
-  geometry.positions = { Point{0,0,0}, Point{2,0,0}, Point{0,0,2} };
-  geometry.stride = sizeof(Point);
-  geometry.fields = { { 0, sizeof(Point), Component::Float32 } };
-  geometry.vertices.resize(geometry.positions.size() * sizeof(Point));
-  std::memcpy(geometry.vertices.data(), geometry.positions.data(), geometry.vertices.size());
-
-  auto triangleCount = [&] (double worldSize, double splitSize) {
+static void testLocalOriginAndManualSize() {
+  auto triangleCount = [] (float offset, double worldSize) {
+    D3D11QuadDistanceGeometry geometry;
+    geometry.positions = { Point{offset,0,0}, Point{offset + 2,0,0}, Point{offset,0,2} };
+    geometry.stride = sizeof(Point);
+    geometry.fields = { { 0, sizeof(Point), Component::Float32 } };
+    geometry.vertices.resize(geometry.positions.size() * sizeof(Point));
+    std::memcpy(geometry.vertices.data(), geometry.positions.data(), geometry.vertices.size());
     geometry.manualWorldSize = worldSize;
-    geometry.manualSplitSize = splitSize;
+
     size_t count = 0;
-    assert(subdivideQuadByDistance(geometry, localQuadDistanceView(), [&] (const D3D11QuadDistanceMesh& mesh) {
+    subdivideQuadByDistance(geometry, { }, [&] (const D3D11QuadDistanceMesh& mesh) {
       count += mesh.indices.size() / 3;
       return true;
-    }));
+    });
     return count;
   };
 
-  auto coarse = triangleCount(100, 25);
-  assert(coarse < triangleCount(100, 0));
-  assert(coarse < triangleCount(200, 25));
   assert(triangleCount(0, 0) > 1);
-  auto normal = triangleCount(10000, 100);
-  assert(minimumManualSubdivisionTriangles(geometry) <= normal);
-  geometry.manualWorldSize = 100000000;
-  geometry.manualSplitSize = 0;
-  assert(minimumManualSubdivisionTriangles(geometry) > (320u << 20) / (3 * (sizeof(Point) + sizeof(uint32_t))));
+  assert(triangleCount(200, 0) == 0);
+  assert(triangleCount(0, 200) > triangleCount(0, 100));
+  assert(triangleCount(0, 1000) > 1);
+  assert(triangleCount(40, 1000) == 0);
 }
+
 
 static void testPackedVertexAttributes() {
   struct Vertex {
@@ -124,7 +120,9 @@ static void testPackedVertexAttributes() {
     Vertex { { 64,0,0 }, 0x55667788u, { 0x3c00, 0x3c00 }, 255, 32767 },
     Vertex { { 0,0,64 }, 0x99aabbccu, { 0x0000, 0x3c00 }, 0, 0 },
   };
-  const D3D11QuadDistanceView view = { { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }, { 0,0,0 } };
+  const D3D11QuadDistanceSpace space = { std::array<float, 16> {
+    1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,
+  } };
   D3D11QuadDistanceGeometry geometry;
   geometry.stride = sizeof(Vertex);
   geometry.fields = {
@@ -140,7 +138,7 @@ static void testPackedVertexAttributes() {
   std::memcpy(geometry.vertices.data(), source.data(), sizeof(source));
 
   bool foundMidpoint = false;
-  assert(subdivideQuadByDistance(geometry, view, [&] (const D3D11QuadDistanceMesh& mesh) {
+  assert(subdivideQuadByDistance(geometry, space, [&] (const D3D11QuadDistanceMesh& mesh) {
     for (uint32_t index : mesh.indices) {
       Vertex vertex;
       std::memcpy(&vertex, mesh.vertices.data() + index * sizeof(Vertex), sizeof(Vertex));
@@ -212,7 +210,7 @@ static void testProfileMoves() {
 int main() {
   testDistance();
   testSharedDiagonal();
-  testManualLocalSize();
+  testLocalOriginAndManualSize();
   testPackedVertexAttributes();
   testProfileMoves();
 }

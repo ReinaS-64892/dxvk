@@ -96,7 +96,7 @@ namespace dxvk {
       uint32_t triangles = 0;
       uint32_t planarTriangles = 0;
       uint32_t topologyTag = 0;
-      double manualWorldSize = 0, manualSplitSize = 0;
+      double manualWorldSize = 0;
       std::optional<Sha1Hash> vs, ps, geometry;
       std::optional<std::pair<uint32_t, uint32_t>> model;
       while (!lines.empty()) {
@@ -130,8 +130,6 @@ namespace dxvk {
           readHash(geometry);
         else if (field == "# Manual world size (m)")
           manualWorldSize = parseSize(line);
-        else if (field == "# Manual split size (m)")
-          manualSplitSize = parseSize(line);
         else if (field == "# Input topology tag") {
           if (!parseUint(trim(line), topologyTag) || topologyTag > 98)
             return;
@@ -167,7 +165,7 @@ namespace dxvk {
         addUnique(profiles.hiddenPlanes, { { *vs, *ps }, *geometry, triangles ? triangles : 2u, quad, uint8_t(topologyTag) });
       else if (role == Role::Verified && triangles)
         addUnique(profiles.verified, { { *vs, *ps }, *geometry, model ? model->first : 0u, model ? model->second : 0u,
-          triangles, quad, planarTriangles, bool(model), manualWorldSize, manualSplitSize, uint8_t(topologyTag) });
+          triangles, quad, planarTriangles, bool(model), manualWorldSize, uint8_t(topologyTag) });
     }
 
     void readProfileFile(const std::filesystem::path& path, Role role, D3D11QuadLiveProfiles& profiles) {
@@ -212,7 +210,7 @@ namespace dxvk {
         && slot == other.slot && byteOffset == other.byteOffset
         && triangles == other.triangles && quad == other.quad
         && planarTriangles == other.planarTriangles && hasModel == other.hasModel
-        && manualWorldSize == other.manualWorldSize && manualSplitSize == other.manualSplitSize
+        && manualWorldSize == other.manualWorldSize
         && topologyTag == other.topologyTag;
   }
 
@@ -328,7 +326,7 @@ namespace dxvk {
       contents << "# World size unavailable\n";
       if (!primitive)
         contents << "# Measured span (local units): " << plane.span << '\n';
-      contents << "# Manual world size (m):\n# Manual split size (m):\n";
+      contents << "# Manual world size (m):\n";
     }
     const char* prefix = plane.primitive == D3D11QuadPrimitive::Quad ? "unity-quad-"
                        : primitive ? "unity-plane-" : "plane-";

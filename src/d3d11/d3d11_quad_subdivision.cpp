@@ -18,6 +18,11 @@ namespace dxvk {
 
   namespace {
 
+    bool isAffineModel(const std::array<float, 16>& matrix) {
+      return std::all_of(matrix.begin(), matrix.end(), [] (float value) { return std::isfinite(value); })
+          && matrix[3] == 0 && matrix[7] == 0 && matrix[11] == 0 && matrix[15] == 1;
+    }
+
     constexpr uint32_t StandardSubdivisionLimit = 512;
     constexpr size_t MaxSnapshotBytes = 32u << 20;
     constexpr size_t MaxDefaultGeometryBufferBytes = 64u << 10;
@@ -85,7 +90,7 @@ namespace dxvk {
 
 
   struct D3D11QuadSubdivision::DistanceWorker {
-    using View = D3D11QuadDistanceView;
+    using Space = D3D11QuadDistanceSpace;
 
     struct VertexFields {
       std::array<D3D11QuadDistanceGeometry::Field, MaxNumVertexAttributes> fields = { };
@@ -139,7 +144,7 @@ namespace dxvk {
 
     struct Entry {
       Quad quad;
-      View view;
+      Space space;
       std::optional<PlanarKey> key;
       PlanarSource source;
       Rc<DxvkDevice> device;
@@ -170,18 +175,18 @@ namespace dxvk {
       worker.join();
     }
 
-    Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const View& view, bool& evaluated) {
-      return get(device, quad, view, evaluated, std::nullopt, PlanarSource());
+    Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const Space& space, bool& evaluated) {
+      return get(device, quad, space, evaluated, std::nullopt, PlanarSource());
     }
 
-    Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const View& view, bool& evaluated,
+    Mesh get(const Rc<DxvkDevice>& device, const Quad& quad, const Space& space, bool& evaluated,
              const std::optional<PlanarKey>& key, PlanarSource source, const uint8_t* captured = nullptr) {
       std::unique_lock lock(mutex, std::try_to_lock);
       if (!lock)
         return { };
 
       for (auto& entry : cache) {
-        if (entry->key == key && entry->view == view && entry->quad == quad) {
+        if (entry->key == key && entry->space == space && entry->quad == quad) {
           entry->lastUse = ++serial;
           evaluated = !entry->pending;
           return entry->mesh;
@@ -200,7 +205,7 @@ namespace dxvk {
         }
         auto entry = std::make_shared<Entry>();
         entry->quad = quad;
-        entry->view = view;
+        entry->space = space;
         entry->key = key;
         entry->source = std::move(source);
         entry->device = device;
@@ -221,7 +226,7 @@ namespace dxvk {
       return { };
     }
 
-    Mesh getCaptured(const Rc<DxvkDevice>& device, const Quad& quad, const View& view,
+    Mesh getCaptured(const Rc<DxvkDevice>& device, const Quad& quad, const Space& space,
                      bool& evaluated, bool& readable, PlanarKey key, PlanarSource source,
                      BufferData vertices, BufferData indices, const std::vector<BufferData>& streams) {
       auto& draw = source.draw;
@@ -275,7 +280,7 @@ namespace dxvk {
       draw.indices = { };
       source.streams.clear();
       readable = true;
-      return get(device, quad, view, evaluated, key, std::move(source), packed.data());
+      return get(device, quad, space, evaluated, key, std::move(source), packed.data());
     }
 
     void run() {
@@ -352,7 +357,7 @@ namespace dxvk {
               std::memcpy(output + field.offset, data, field.size);
             }
             auto position = output + entry.quad.attributes[0].offset;
-            if (entry.key->fields.requireUnitW && !entry.view.local) {
+            if (entry.key->fields.requireUnitW && !entry.space.local()) {
               float w;
               std::memcpy(&w, position + 3 * sizeof(float), sizeof(w));
               if (w != 1.0f)
@@ -373,16 +378,15 @@ namespace dxvk {
         if (approval.shaders != entry.key->shaders || approval.topologyTag != topologyTag || approval.geometry != hash
          || approval.triangles != geometry.positions.size() / 3)
           continue;
-        if (!report || (entry.view.local && report->manualWorldSize == 0.0 && approval.manualWorldSize > 0.0))
+        if (!report || (entry.space.local() && report->manualWorldSize == 0.0 && approval.manualWorldSize > 0.0))
           report = &approval;
       }
       if (!report)
         return false;
       geometry.manualWorldSize = report->manualWorldSize;
-      geometry.manualSplitSize = report->manualSplitSize;
       if (report->planarTriangles != report->triangles) {
         geometry.selectedTriangles = selectQuadPlaneTriangles(geometry.positions,
-          entry.view.local || !report->hasModel ? nullptr : entry.view.model.data());
+          entry.space.local() || !report->hasModel ? nullptr : entry.space.model->data());
         if (geometry.selectedTriangles.empty())
           return false;
       }
@@ -426,36 +430,21 @@ namespace dxvk {
         loadQuad(quad, geometry);
       }
 
-      bool manual = entry.view.local && geometry.manualWorldSize > 0.0;
-      auto reportManualBudget = [&] (double minimumTriangles) {
-        Logger::warn(str::format("D3D11 quad distance: manual subdivision input too fine for the mesh budget",
-          ", world size ", geometry.manualWorldSize, " m, split size ",
-          geometry.manualSplitSize > 0.0 ? geometry.manualSplitSize : 10.0,
-          geometry.manualSplitSize > 0.0 ? " m" : " m (default)",
-          ", at least ", std::ceil(minimumTriangles), " triangles, budget ", LargeMeshBudget >> 20, " MiB",
-          ", VS ", entry.key->shaders[0].toString(), ", PS ", entry.key->shaders[1].toString()));
-      };
+      bool manual = entry.space.local() && geometry.manualWorldSize > 0.0;
       constexpr size_t TriangleVertices = 3;
-      size_t bytesPerTriangle = TriangleVertices * (size_t(quad.stride) + sizeof(uint32_t));
-      if (manual) {
-        double minimumTriangles = minimumManualSubdivisionTriangles(geometry);
-        if (minimumTriangles > LargeMeshBudget / bytesPerTriangle) {
-          reportManualBudget(minimumTriangles);
-          Mesh rejected;
-          rejected.manualInputTooFine = true;
-          return rejected;
-        }
-      }
-
       D3D11QuadDistanceMesh result;
       bool manualInputTooFine = false;
-      bool complete = subdivideQuadByDistance(geometry, entry.view, [&] (const D3D11QuadDistanceMesh& part) {
+      bool complete = subdivideQuadByDistance(geometry, entry.space, [&] (const D3D11QuadDistanceMesh& part) {
         if (stopping || result.indices.size() + part.indices.size() > UINT32_MAX)
           return false;
-        if ((entry.view.local || (entry.key && !entry.key->streams.empty())) && result.vertices.size() + part.vertices.size()
+        if ((entry.space.local() || (entry.key && !entry.key->streams.empty())) && result.vertices.size() + part.vertices.size()
          + (result.indices.size() + part.indices.size()) * sizeof(uint32_t) > LargeMeshBudget) {
           if (manual) {
-            reportManualBudget(double(result.indices.size() + part.indices.size()) / TriangleVertices);
+            Logger::warn(str::format("D3D11 quad distance: manual subdivision input too fine for the mesh budget",
+              ", world size ", geometry.manualWorldSize, " m, at least ",
+              (result.indices.size() + part.indices.size()) / TriangleVertices, " triangles, budget ",
+              LargeMeshBudget >> 20, " MiB, VS ", entry.key->shaders[0].toString(),
+              ", PS ", entry.key->shaders[1].toString()));
             manualInputTooFine = true;
           } else {
             Logger::warn("D3D11 quad distance: subdivision exceeded the mesh memory budget");
@@ -535,9 +524,8 @@ namespace dxvk {
       device->waitForResource(*indices, DxvkAccess::Write);
       Logger::info(str::format("D3D11 quad distance: prepared ", result.indices.size() / 3,
         entry.source.draw.patchPoints ? " three-control-point patches" : " triangles",
-        entry.view.local && geometry.manualWorldSize > 0.0
-          ? str::format(", manual world size ", geometry.manualWorldSize, " m, split size ",
-                        geometry.manualSplitSize > 0.0 ? geometry.manualSplitSize : 10.0, " m")
+        entry.space.local() && geometry.manualWorldSize > 0.0
+          ? str::format(", manual world size ", geometry.manualWorldSize, " m")
           : ""));
       return { DxvkBufferSlice(std::move(vertices)), DxvkBufferSlice(std::move(indices)),
                VK_INDEX_TYPE_UINT32, uint32_t(result.indices.size()), 0u, std::move(streams) };
@@ -969,8 +957,7 @@ namespace dxvk {
       return matrix[4 * column + row];
     };
 
-    if (!std::all_of(std::begin(matrix), std::end(matrix), [] (float value) { return std::isfinite(value); })
-     || at(3, 0) != 0 || at(3, 1) != 0 || at(3, 2) != 0 || at(3, 3) != 1)
+    if (!isAffineModel(matrix))
       return -1;
 
     double x0 = at(0, 0), x1 = at(1, 0), x2 = at(2, 0);
@@ -1789,6 +1776,7 @@ namespace dxvk {
     }
 
     const auto& transform = state.vs->quadTransform;
+    const auto& planeModel = state.vs->quadPlaneModel;
     auto matchesDraw = [&] (const Profile& report) {
       return sameDraw(report) && (m_distance || (transform
           && (!report.hasModel || (transform->model.slot == report.slot
@@ -1950,7 +1938,8 @@ namespace dxvk {
       if (!perVertex[xyz.binding] || (transform && xyz.location != transform->positionRegister))
         return unsupported(&Counters::attributesUnsupported, "POSITION0 does not match the vertex transform", layout, position, vb.stride);
 
-      fields.requireUnitW = xyz.format == VK_FORMAT_R32G32B32A32_SFLOAT && transform && transform->usesPositionW;
+      fields.requireUnitW = xyz.format == VK_FORMAT_R32G32B32A32_SFLOAT
+        && (transform ? transform->usesPositionW : planeModel && planeModel->usesPositionW);
       quad.attributes = { };
       quad.attributes[0] = { xyz.offset + (packStreams ? streams[streamIndices[xyz.binding]].packedOffset : 0), 3 };
       auto overlaps = [] (uint32_t a, uint32_t aSize, uint32_t b, uint32_t bSize) {
@@ -2096,44 +2085,45 @@ namespace dxvk {
     }
 
     bool mappedMatrix = false;
-    auto readMatrix = [&] (const D3D11QuadModel::Binding& binding, bool* usedMapping = nullptr)
+    auto readMatrix = [&] (const D3D11QuadModel::Binding& binding, bool validateInverse)
         -> std::optional<std::array<float, 16>> {
       const auto& cbv = state.cbv[D3D11ShaderType::eVertex].buffers[binding.slot];
       uint64_t offset = uint64_t(binding.firstRegister) * 16u;
-      constexpr size_t MatrixBytes = 16 * sizeof(float);
+      size_t size = (validateInverse ? 32 : 16) * sizeof(float);
       if (!cbv.buffer || cbv.buffer->Desc()->BindFlags != D3D11_BIND_CONSTANT_BUFFER
-       || offset + MatrixBytes > uint64_t(cbv.constantBound) * 16u)
+       || offset + size > uint64_t(cbv.constantBound) * 16u)
         return { };
 
       offset += uint64_t(cbv.constantOffset) * 16u;
-      auto bytes = bufferData(*cbv.buffer.ptr(), offset, MatrixBytes);
+      auto bytes = bufferData(*cbv.buffer.ptr(), offset, size);
       if (!bytes.data) {
         auto mapped = mappedBufferData(*cbv.buffer.ptr());
-        if (!mapped.data || !mapped.contains(offset, MatrixBytes))
+        if (!mapped.data || !mapped.contains(offset, size))
           return { };
         bytes.data = mapped.data + offset;
-        if (usedMapping)
-          *usedMapping = true;
+        mappedMatrix = true;
       }
 
+      std::array<float, 32> values;
+      std::memcpy(values.data(), bytes.data, size);
+      if (validateInverse && !isQuadModelInversePair(values.data()))
+        return { };
+
       std::array<float, 16> matrix;
-      std::memcpy(matrix.data(), bytes.data, MatrixBytes);
+      std::copy_n(values.begin(), matrix.size(), matrix.begin());
       return matrix;
     };
-    auto matrix = transform ? readMatrix(transform->model, &mappedMatrix) : std::nullopt;
+
+    auto matrix = transform ? readMatrix(transform->model, false) : std::nullopt;
+    if (!matrix && m_distance && planeModel && position < attributeCount
+     && layout->GetInput(position).attribute().location == planeModel->positionRegister)
+      matrix = readMatrix(planeModel->model, true);
     double scale = matrix ? worldScale(*matrix) : -1.0;
 
     if (m_distance) {
-      auto view = localQuadDistanceView();
-      if (!trianglePatch && matrix && scale >= 0) {
-        auto projection = readMatrix(transform->projection);
-        if (projection) {
-          if (auto measured = readQuadDistanceView(matrix->data(), projection->data()))
-            view = *measured;
-        }
-      }
+      D3D11QuadDistanceSpace space = { matrix && isAffineModel(*matrix) ? matrix : std::nullopt };
 
-      if (!view.local && !planar && scale < 100) {
+      if (!space.local() && !planar && scale < 100) {
         count(&Counters::belowThreshold);
         return { };
       }
@@ -2184,7 +2174,7 @@ namespace dxvk {
           for (const auto& stream : key.streams)
             streamData.push_back(readableBuffer(*ia.vertexBuffers[stream.slot].buffer.ptr()));
 
-          mesh = m_distance->getCaptured(device.GetDXVKDevice(), quad, view, evaluated, captured,
+          mesh = m_distance->getCaptured(device.GetDXVKDevice(), quad, space, evaluated, captured,
             key, job, vertices, indices, streamData);
           readable = captured;
         }
@@ -2225,15 +2215,15 @@ namespace dxvk {
         if (!readable)
           return unsupported(&Counters::dataUnknown, "source vertex or index data unavailable");
         if (!captured)
-          mesh = m_distance->get(device.GetDXVKDevice(), quad, view, evaluated, std::move(key), std::move(job));
+          mesh = m_distance->get(device.GetDXVKDevice(), quad, space, evaluated, std::move(key), std::move(job));
       } else {
-        mesh = m_distance->get(device.GetDXVKDevice(), quad, view, evaluated);
+        mesh = m_distance->get(device.GetDXVKDevice(), quad, space, evaluated);
       }
       if (mesh.manualInputTooFine)
         return { };
       if (evaluated && !mesh.indexCount)
-        return unsupported(&Counters::meshUnavailable, view.local
-          ? "worker produced no local-coordinate mesh" : "worker produced no mesh for the current distance cell");
+        return unsupported(&Counters::meshUnavailable, space.local()
+          ? "worker produced no local-coordinate mesh" : "worker produced no world-origin subdivision mesh");
       if (mesh.indexCount) {
         count(&Counters::replaced);
         mesh.slot = vertexBinding;
@@ -2242,7 +2232,7 @@ namespace dxvk {
           m_reportedDistancePairs.push_back(pair);
           Logger::info(str::format("D3D11 quad distance: using ", mesh.indexCount / 3,
             trianglePatch ? " three-control-point patches, VS " : " triangles, VS ", vs.toString(),
-            ", PS ", ps.toString(), view.local ? ", local-coordinate subdivision" : "",
+            ", PS ", ps.toString(), space.local() ? ", local-coordinate subdivision (model origin)" : ", world-origin subdivision",
             mesh.streams ? str::format(", vertex streams ", mesh.streams->size()) : "",
             unboundSlots || constantSlots ? str::format(", kept ", unboundSlots, " unbound and ",
               constantSlots, " zero-stride vertex slots") : ""));

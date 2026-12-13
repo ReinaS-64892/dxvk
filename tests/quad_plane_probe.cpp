@@ -193,7 +193,7 @@ static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
   }
   live = profiles.read(error);
   assert(live && std::any_of(live->verified.begin(), live->verified.end(), [] (const auto& item) {
-    return item.triangles == 200 && !item.hasModel && item.manualWorldSize == 1500 && item.manualSplitSize == 25;
+    return item.triangles == 200 && !item.hasModel && item.manualWorldSize == 1500;
   }));
 
   std::filesystem::remove_all(root);

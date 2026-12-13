@@ -26,10 +26,6 @@ namespace dxvk {
       return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     }
 
-    Point cross(const Point& a, const Point& b) {
-      return { a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0] };
-    }
-
     double length(const Point& v) {
       return std::hypot(v[0], v[1], v[2]);
     }
@@ -38,41 +34,60 @@ namespace dxvk {
       return geometry.selectedTriangles.empty() || geometry.selectedTriangles[index];
     }
 
-    double manualLocalEdgeLength(const D3D11QuadDistanceGeometry& geometry) {
-      Point lower = { INFINITY, INFINITY, INFINITY };
-      Point upper = { -INFINITY, -INFINITY, -INFINITY };
-      for (size_t i = 0; i < geometry.positions.size(); i++) {
-        if (!selectedTriangle(geometry, i / 3))
+    constexpr double NearEdgeLimit = 10.0;
+
+    double localDistanceScale(const D3D11QuadDistanceGeometry& geometry) {
+      if (geometry.manualWorldSize > 0.0) {
+        Point lower = { INFINITY, INFINITY, INFINITY };
+        Point upper = { -INFINITY, -INFINITY, -INFINITY };
+        for (size_t i = 0; i < geometry.positions.size(); i++) {
+          if (!selectedTriangle(geometry, i / 3))
+            continue;
+          for (size_t axis = 0; axis < 3; axis++) {
+            auto value = double(geometry.positions[i][axis]);
+            lower[axis] = std::min(lower[axis], value);
+            upper[axis] = std::max(upper[axis], value);
+          }
+        }
+        return geometry.manualWorldSize / length(subtract(upper, lower));
+      }
+
+      double longestEdge = 0.0;
+      for (size_t i = 0; i < geometry.positions.size() / 3; i++) {
+        if (!selectedTriangle(geometry, i))
           continue;
-        for (size_t axis = 0; axis < 3; axis++) {
-          auto value = double(geometry.positions[i][axis]);
-          lower[axis] = std::min(lower[axis], value);
-          upper[axis] = std::max(upper[axis], value);
+        for (size_t j = 0; j < 3; j++) {
+          auto a = positionAsPoint(geometry.positions[3 * i + j]);
+          auto b = positionAsPoint(geometry.positions[3 * i + (j + 1) % 3]);
+          longestEdge = std::max(longestEdge, length(subtract(a, b)));
         }
       }
-      double target = geometry.manualSplitSize > 0.0 ? geometry.manualSplitSize : 10.0;
-      return length(subtract(upper, lower)) * (target / geometry.manualWorldSize);
+
+      // Preserve the former eight-segment resolution near the model origin
+      // when no conversion from model units to metres is known.
+      return (8.0 * NearEdgeLimit) / longestEdge;
     }
 
-    Point worldPosition(const Position& p, const D3D11QuadDistanceView& view) {
+    Point distancePosition(const Position& p, const D3D11QuadDistanceSpace& space, double localScale) {
+      if (!space.model)
+        return { p[0] * localScale, p[1] * localScale, p[2] * localScale };
+
+      const auto& model = *space.model;
       Point result = { };
-
       for (uint32_t i = 0; i < 3; i++) {
-        result[i] = double(view.model[12 + i]) - view.eye[i];
+        result[i] = model[12 + i];
         for (uint32_t j = 0; j < 3; j++)
-          result[i] += double(p[j]) * view.model[4 * j + i];
+          result[i] += double(p[j]) * model[4 * j + i];
       }
-
       return result;
     }
 
-    bool needsSplit(const Point& a, const Point& b, double eyeRadius) {
+    bool needsSplit(const Point& a, const Point& b) {
       const auto& start = std::min(a, b);
       const auto& end = std::max(a, b);
       auto delta = subtract(end, start);
       double squared = dot(delta, delta);
 
-      constexpr double NearEdgeLimit = 10.0;
       if (squared <= NearEdgeLimit * NearEdgeLimit)
         return false;
 
@@ -80,7 +95,7 @@ namespace dxvk {
       Point closest = { start[0] + t * delta[0], start[1] + t * delta[1], start[2] + t * delta[2] };
       // Include nearby triangle interiors even when the original edges lie
       // outside the near band. The shared edge alone determines the split.
-      double distance = length(closest) - eyeRadius - std::sqrt(squared);
+      double distance = length(closest) - std::sqrt(squared);
       double boundary = 100.0;
       double limit = NearEdgeLimit;
       while (distance > boundary) {
@@ -96,7 +111,7 @@ namespace dxvk {
     }
 
     struct Vertex {
-      Point world;
+      Point position;
       Point weights;
     };
 
@@ -105,7 +120,7 @@ namespace dxvk {
     Vertex midpoint(const Vertex& a, const Vertex& b) {
       Vertex result;
       for (uint32_t i = 0; i < 3; i++) {
-        result.world[i] = 0.5 * (a.world[i] + b.world[i]);
+        result.position[i] = 0.5 * (a.position[i] + b.position[i]);
         result.weights[i] = 0.5 * (a.weights[i] + b.weights[i]);
       }
       return result;
@@ -181,73 +196,8 @@ namespace dxvk {
   }
 
 
-  std::optional<D3D11QuadDistanceView> readQuadDistanceView(const float* model, const float* projection) {
-    for (auto* matrix : { model, projection }) {
-      if (!std::all_of(matrix, matrix + 16, [] (float value) { return std::isfinite(value); }))
-        return { };
-    }
-
-    // The perspective eye is the intersection of the clip X=0, Y=0 and
-    // W=0 planes. This also works for off-axis perspective projection.
-    Point x = { projection[0], projection[4], projection[8] };
-    Point y = { projection[1], projection[5], projection[9] };
-    Point w = { projection[3], projection[7], projection[11] };
-    auto yz = cross(y, w);
-    auto zx = cross(w, x);
-    auto xy = cross(x, y);
-    double determinant = dot(x, yz);
-    if (!std::isfinite(determinant) || std::abs(determinant) <= 1e-8 * length(x) * length(y) * length(w))
-      return { };
-
-    D3D11QuadDistanceView view;
-    std::copy_n(model, 16, view.model.begin());
-
-    // A replacement is reusable as the eye moves within the same cell. The
-    // radius keeps the edge test conservative anywhere in that cell.
-    constexpr double CellSize = 16.0;
-    view.eyeRadius = std::sqrt(3.0) * CellSize / 2.0;
-    for (uint32_t i = 0; i < 3; i++) {
-      double eye = -(projection[12] * yz[i] + projection[13] * zx[i] + projection[15] * xy[i]) / determinant;
-      view.eye[i] = std::floor(eye / CellSize) * CellSize + CellSize / 2.0;
-    }
-
-    return view;
-  }
-
-  D3D11QuadDistanceView localQuadDistanceView() {
-    return { { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 }, { }, 0.0, true };
-  }
-
-  double minimumManualSubdivisionTriangles(const D3D11QuadDistanceGeometry& geometry) {
-    size_t count = geometry.positions.size() / 3;
-    if (!count || geometry.positions.size() % 3 || geometry.manualWorldSize <= 0.0
-     || (!geometry.selectedTriangles.empty() && geometry.selectedTriangles.size() != count))
-      return 0.0;
-
-    size_t unchanged = 0;
-    double area = 0.0;
-    for (size_t i = 0; i < count; i++) {
-      if (!selectedTriangle(geometry, i)) {
-        ++unchanged;
-        continue;
-      }
-      auto a = positionAsPoint(geometry.positions[3 * i]);
-      auto b = positionAsPoint(geometry.positions[3 * i + 1]);
-      auto c = positionAsPoint(geometry.positions[3 * i + 2]);
-      area += 0.5 * length(cross(subtract(b, a), subtract(c, a)));
-    }
-
-    if (!(area > 0.0))
-      return 0.0;
-    double edge = manualLocalEdgeLength(geometry);
-    // An equilateral triangle has the largest area for a given maximum edge length.
-    double largestArea = (std::sqrt(3.0) / 4.0) * edge * edge;
-    return unchanged + std::max(area / largestArea, double(count - unchanged));
-  }
-
-
   bool subdivideQuadByDistance(
-          const D3D11QuadDistanceGeometry& geometry, const D3D11QuadDistanceView& view,
+          const D3D11QuadDistanceGeometry& geometry, const D3D11QuadDistanceSpace& space,
           const std::function<bool(const D3D11QuadDistanceMesh&)>& upload) {
     if (!geometry.stride || geometry.positions.empty() || geometry.positions.size() % 3
      || geometry.vertices.size() != geometry.stride * geometry.positions.size()
@@ -257,26 +207,10 @@ namespace dxvk {
     size_t count = geometry.positions.size() / 3;
     if (!geometry.selectedTriangles.empty() && geometry.selectedTriangles.size() != count)
       return false;
-    double localLimitSquared = 0;
-    if (view.local && geometry.manualWorldSize > 0.0) {
-      double localLimit = manualLocalEdgeLength(geometry);
-      localLimitSquared = localLimit * localLimit;
-    } else if (view.local) {
-      for (size_t i = 0; i < count; i++) {
-        if (!selectedTriangle(geometry, i))
-          continue;
-        for (uint32_t j = 0; j < 3; j++) {
-          const auto& a = geometry.positions[3 * i + j];
-          const auto& b = geometry.positions[3 * i + (j + 1) % 3];
-          Point edge = { double(a[0]) - b[0], double(a[1]) - b[1], double(a[2]) - b[2] };
-          localLimitSquared = std::max(localLimitSquared, dot(edge, edge));
-        }
-      }
-      // Use eight segments along the longest source edge when metres and eye position are unknown.
-      localLimitSquared /= 64.0;
-    }
-    if (view.local && !localLimitSquared)
+    double localScale = space.local() ? localDistanceScale(geometry) : 1.0;
+    if (!std::isfinite(localScale) || localScale <= 0.0)
       return false;
+
     bool subdivided = false;
     constexpr size_t PartBytes = 4u << 20;
     const size_t TriangleBytes = 3 * (geometry.stride + sizeof(uint32_t));
@@ -296,7 +230,9 @@ namespace dxvk {
       const auto* positions = geometry.positions.data() + base;
       Triangle original = { };
       for (uint32_t j = 0; j < 3; j++) {
-        original[j].world = worldPosition(positions[j], view);
+        original[j].position = distancePosition(positions[j], space, localScale);
+        if (!std::isfinite(dot(original[j].position, original[j].position)))
+          return false;
         original[j].weights[j] = 1.0;
       }
       stack.push_back(original);
@@ -307,12 +243,11 @@ namespace dxvk {
         uint32_t longest = 3;
         double longestSquared = 0.0;
         for (uint32_t j = 0; j < 3 && selectedTriangle(geometry, i); j++) {
-          const auto& a = triangle[j].world;
-          const auto& b = triangle[(j + 1) % 3].world;
+          const auto& a = triangle[j].position;
+          const auto& b = triangle[(j + 1) % 3].position;
           auto delta = subtract(b, a);
           double squared = dot(delta, delta);
-          if (squared > longestSquared
-           && (view.local ? squared > localLimitSquared : needsSplit(a, b, view.eyeRadius))) {
+          if (std::isfinite(squared) && squared > longestSquared && needsSplit(a, b)) {
             longest = j;
             longestSquared = squared;
           }
@@ -326,7 +261,7 @@ namespace dxvk {
           const auto& b = triangle[next];
           const auto& c = triangle[last];
           auto middle = midpoint(a, b);
-          if (middle.world == a.world || middle.world == b.world)
+          if (middle.position == a.position || middle.position == b.position)
             return false;
 
           stack.push_back({ middle, b, c });

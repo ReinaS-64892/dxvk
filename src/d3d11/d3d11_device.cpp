@@ -1012,7 +1012,7 @@ namespace dxvk {
       if (subdivision->analyzesPlanes() || subdivision->hasLiveProfiles()) {
         try {
           shader->quadTransform = findQuadTransform(pShaderBytecode, BytecodeLength, nullptr,
-            subdivision->analyzesPlanes() ? &shader->quadPlaneModel : nullptr);
+            &shader->quadPlaneModel);
         } catch (const std::bad_alloc&) { }
       }
 
