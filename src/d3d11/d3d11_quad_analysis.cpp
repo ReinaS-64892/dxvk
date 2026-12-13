@@ -585,8 +585,10 @@ namespace dxvk {
   }
 
 
-  D3D11QuadAnalysis::D3D11QuadAnalysis(std::string path, bool verifiedOnly, bool managed)
-  : m_verifiedOnly(verifiedOnly) {
+  D3D11QuadAnalysis::D3D11QuadAnalysis(std::string path, bool verifiedOnly, bool managed,
+          std::shared_ptr<std::atomic<size_t>> codeBudget)
+  : m_verifiedOnly(verifiedOnly),
+    m_budget(codeBudget ? std::move(codeBudget) : std::make_shared<std::atomic<size_t>>(0u)) {
     if (!path.empty())
       m_directories.emplace(str::topath(path.c_str()), managed);
 

@@ -517,11 +517,14 @@ namespace dxvk {
     dxvk::mutex m_quadIpcMutex;
     dxvk::condition_variable m_quadIpcWake;
     bool m_quadIpcStop = false;
+    bool m_quadIpcDistance = false;
+    std::string m_quadIpcSession;
     dxvk::thread m_quadIpcThread;
 
     void RunQuadIpc(std::string lastControl);
     std::string ReadQuadControl() const;
     void ApplyQuadControl(const std::string& control, bool managed);
+    void WriteQuadAnalysisStatus() const;
     void SetQuadSubdivision(const D3D11Options& options);
 
     DxvkShaderOptions               m_shaderOptions = { };

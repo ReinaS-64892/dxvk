@@ -66,10 +66,18 @@ namespace dxvk {
       uint32_t size;
     };
 
-    D3D11QuadSubdivision(const D3D11Options& options, uint64_t activationId);
+    D3D11QuadSubdivision(const D3D11Options& options, const D3D11QuadSubdivision* previous);
     ~D3D11QuadSubdivision();
 
     bool hasLiveProfiles() const { return m_liveDirectories; }
+
+    void setFullAnalysis(bool full) {
+      m_analyzeFull.store(full, std::memory_order_relaxed);
+    }
+
+    unsigned analysisMode() const {
+      return analyzesPlanes() ? (m_analyzeFull.load(std::memory_order_relaxed) ? 2u : 1u) : 0u;
+    }
 
     bool enabled() const {
       return m_analysis || m_distance;
@@ -77,8 +85,6 @@ namespace dxvk {
 
     void updateBuffer(D3D11Buffer& buffer, size_t offset, size_t size,
                       const void* data, bool discard);
-
-    uint64_t activationId() const { return m_activationId; }
 
     void invalidateTrackedBuffers();
 
@@ -195,7 +201,7 @@ namespace dxvk {
     bool m_diagnostics;
     bool m_liveDirectories;
     bool m_analyze;
-    bool m_analyzeFull;
+    std::atomic<bool> m_analyzeFull;
     bool m_hideAll = false;
     std::vector<std::array<Sha1Hash, 2>> m_hiddenPairs;
     std::optional<std::array<Sha1Hash, 2>> m_capturePair;
@@ -224,9 +230,9 @@ namespace dxvk {
     };
 
     std::vector<ReportedQuad> m_reportedPairs;
-    std::shared_ptr<std::atomic<size_t>> m_snapshotBytes = std::make_shared<std::atomic<size_t>>(0u);
+    std::shared_ptr<std::atomic<size_t>> m_snapshotBytes;
     uint64_t m_activationId;
-    std::atomic<uint64_t> m_bufferEpoch;
+    std::shared_ptr<std::atomic<uint64_t>> m_bufferEpoch;
     std::vector<CachedMesh> m_meshes;
     size_t m_meshBytes = 0;
     Counters m_counts;

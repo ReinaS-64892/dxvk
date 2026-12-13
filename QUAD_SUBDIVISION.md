@@ -226,11 +226,15 @@ D3D11 フロントエンドは、従来の厳しい形状・入力・状態の�
 
 ## Manager IPC
 
-Manager は `/dev/shm/vrchat_qs/control` に `RSQS1 <enabled> <analysis> <distance> <session-id>` の1行を送る。解析は 0（無効）、1（primitive）、2（full）、他のフラグは 0 または 1。Wine では既定で `Z:\dev\shm\vrchat_qs` を読み、`DXVK_QS_IPC_PATH` でパスを指定できる。DXVK は100 msごとに確認し、Manager の更新が3秒途切れると無効化する。最初の IPC 接続までは既存の起動設定を使用する。
+解析の有効・無効はプロセス起動時の `DXVK_QS_ANALYSIS=1` または `DXVK_QS_ANALYSIS=0` で指定する。未指定時は既存の DXVK 設定を使う。
+
+Manager は `/dev/shm/vrchat_qs/control` に `RSQS2 <mode> <distance> <session-id>` を送る。mode は 1（primitive）または 2（full）、distance は 0 または 1。mode の切り替えは起動時に解析を有効にした場合に適用する。解析が有効な間は両モードに共通のジオメトリとシェーダー情報を保持し、モード変更で解析ワーカーやバッファ追跡を作り直さない。QS はセッションの `analysis-status` に `RSQS2 <mode>` を返す。0 は無効、1 と 2 は現在のモード。
+
+Wine では既定で `Z:\dev\shm\vrchat_qs` を使い、`DXVK_QS_IPC_PATH` で上書きできる。DXVK は100 msごとに確認し、Manager の更新が3秒途切れると Manager の距離分割とプロファイルを解除する。解析は起動設定で続ける。
 
 セッション内の `profiles` は、先頭に `V`（分割対象）または `H`（一時非表示）を付けた既存の Plane analysis report を `0x1e` で区切る。非表示は解析中だけ適用する。解析候補は同セッションの一時ディレクトリ `suggestion/` に返す。ユーザーが承認したレポートを設定ディレクトリに保存するのは Manager の役割。
 
-完全に無効な間は QS 用のシェーダーおよびバッファの情報を採取しない。無効中に作成済みの素材を解析・分割するには、有効化してから再ロードする。
+解析を使う場合はアプリの起動前に有効にする。QS 全体が無効な間に作られたシェーダーやバッファの情報は保持されない。
 
 ### GPU バッファの非同期読み戻し
 

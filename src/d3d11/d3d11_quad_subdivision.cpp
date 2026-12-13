@@ -545,7 +545,7 @@ namespace dxvk {
   };
 
 
-  D3D11QuadSubdivision::D3D11QuadSubdivision(const D3D11Options& options, uint64_t activationId)
+  D3D11QuadSubdivision::D3D11QuadSubdivision(const D3D11Options& options, const D3D11QuadSubdivision* previous)
   : m_subdivisions(options.quadSubdivision),
     m_cellSize(options.quadSubdivisionCellSize),
     m_maxSubdivisions(options.quadSubdivisionMaxSubdivisions),
@@ -554,8 +554,10 @@ namespace dxvk {
     m_liveDirectories(!options.quadSubdivisionAnalysisPath.empty()),
     m_analyze(options.quadSubdivisionAnalyze),
     m_analyzeFull(options.quadSubdivisionAnalyzeFull),
-    m_activationId(activationId ? activationId : g_bufferEpoch.fetch_add(1, std::memory_order_relaxed)),
-    m_bufferEpoch(g_bufferEpoch.fetch_add(1, std::memory_order_relaxed)) {
+    m_snapshotBytes(previous ? previous->m_snapshotBytes : std::make_shared<std::atomic<size_t>>(0u)),
+    m_activationId(previous ? previous->m_activationId : g_bufferEpoch.fetch_add(1, std::memory_order_relaxed)),
+    m_bufferEpoch(previous ? previous->m_bufferEpoch
+      : std::make_shared<std::atomic<uint64_t>>(g_bufferEpoch.fetch_add(1, std::memory_order_relaxed))) {
     std::string_view hidden = m_analyze ? std::string_view(options.quadSubdivisionHide) : std::string_view();
     m_hideAll = hidden == "all";
 
@@ -593,7 +595,8 @@ namespace dxvk {
 
     if (m_analyze || m_liveDirectories) {
       try {
-        m_analysis = std::make_unique<D3D11QuadAnalysis>(options.quadSubdivisionAnalysisPath, !m_analyze, options.quadSubdivisionManaged);
+        m_analysis = std::make_unique<D3D11QuadAnalysis>(options.quadSubdivisionAnalysisPath, !m_analyze,
+          options.quadSubdivisionManaged, previous && previous->m_analysis ? previous->m_analysis->codeBudget() : nullptr);
         if (m_analyze)
           Logger::info(m_analyzeFull ? "D3D11 quad analysis: full mode" : "D3D11 quad analysis: primitive mode");
       } catch (const std::exception& e) {
@@ -632,10 +635,9 @@ namespace dxvk {
   std::shared_ptr<uint8_t[]> D3D11QuadSubdivision::allocateSnapshot(size_t bytes) {
     auto budget = m_snapshotBytes;
     size_t used = budget->load(std::memory_order_relaxed);
-    size_t limit = m_analyzeFull || tracksVerifiedDistanceGeometry() ? 192u << 20
-      : m_analyze ? 64u << 20 : MaxSnapshotBytes;
+    size_t limit = m_analyze || tracksVerifiedDistanceGeometry() ? 192u << 20 : MaxSnapshotBytes;
     do {
-      if (bytes > limit - used)
+      if (used > limit || bytes > limit - used)
         return { };
     } while (!budget->compare_exchange_weak(used, used + bytes, std::memory_order_relaxed));
 
@@ -657,7 +659,7 @@ namespace dxvk {
 
 
   void D3D11QuadSubdivision::invalidateTrackedBuffers() {
-    m_bufferEpoch.store(g_bufferEpoch.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+    m_bufferEpoch->store(g_bufferEpoch.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
   }
 
 
@@ -669,8 +671,7 @@ namespace dxvk {
     constexpr UINT ReadOnlyFlags = GeometryFlags | D3D11_BIND_SHADER_RESOURCE;
     bool immutable = desc.Usage == D3D11_USAGE_IMMUTABLE && !(desc.BindFlags & ~GeometryFlags);
     // A report can be approved after the application creates its source buffers.
-    size_t defaultLimit = m_analyzeFull || tracksVerifiedDistanceGeometry() ? 16u << 20
-      : m_analyze ? 256u << 10 : MaxDefaultGeometryBufferBytes;
+    size_t defaultLimit = m_analyze || tracksVerifiedDistanceGeometry() ? 16u << 20 : MaxDefaultGeometryBufferBytes;
     bool trackedDefault = (m_diagnostics || m_liveDirectories || m_analyze) && desc.Usage == D3D11_USAGE_DEFAULT
       && desc.ByteWidth <= defaultLimit && !(desc.BindFlags & ~ReadOnlyFlags);
     bool geometry = (immutable || trackedDefault) && (desc.BindFlags & GeometryFlags);
@@ -681,7 +682,7 @@ namespace dxvk {
       return;
     }
 
-    uint64_t epoch = m_bufferEpoch.load(std::memory_order_relaxed);
+    uint64_t epoch = m_bufferEpoch->load(std::memory_order_relaxed);
 
     if (discard || buffer.m_quadDataEpoch != epoch || !data)
       buffer.InvalidateQuadData();
@@ -723,7 +724,7 @@ namespace dxvk {
 
 
   void D3D11QuadSubdivision::onMap(D3D11Buffer& buffer, D3D11_MAP type) {
-    uint64_t epoch = m_bufferEpoch.load(std::memory_order_relaxed);
+    uint64_t epoch = m_bufferEpoch->load(std::memory_order_relaxed);
     bool previouslyMapped = buffer.m_quadMappedEpoch == epoch;
     buffer.InvalidateQuadData();
 
@@ -747,7 +748,7 @@ namespace dxvk {
 
 
   D3D11QuadSubdivision::BufferData D3D11QuadSubdivision::mappedBufferData(const D3D11Buffer& buffer) const {
-    if (buffer.m_quadMappedEpoch != m_bufferEpoch.load(std::memory_order_relaxed)
+    if (buffer.m_quadMappedEpoch != m_bufferEpoch->load(std::memory_order_relaxed)
      || buffer.m_quadDataExternal.load(std::memory_order_relaxed))
       return { };
 
@@ -766,7 +767,7 @@ namespace dxvk {
       return { };
 
     if ((buffer.Desc()->Usage == D3D11_USAGE_DEFAULT || buffer.Desc()->BindFlags == D3D11_BIND_CONSTANT_BUFFER)
-     && buffer.m_quadDataEpoch != m_bufferEpoch.load(std::memory_order_relaxed))
+     && buffer.m_quadDataEpoch != m_bufferEpoch->load(std::memory_order_relaxed))
       return { };
 
     return { buffer.m_quadData.get() + offset, size };
@@ -805,7 +806,7 @@ namespace dxvk {
     const auto cookie = buffer.GetCookie();
     const auto revision = buffer.m_quadRevision.load(std::memory_order_relaxed);
     const auto epoch = desc.Usage == D3D11_USAGE_IMMUTABLE ? 0u
-      : m_bufferEpoch.load(std::memory_order_relaxed);
+      : m_bufferEpoch->load(std::memory_order_relaxed);
     for (const auto& entry : m_readbacks) {
       if (entry->cookie != cookie || entry->revision != revision || entry->epoch != epoch
        || entry->offset > begin || uint64_t(entry->offset) + entry->size < end)
@@ -1125,7 +1126,7 @@ namespace dxvk {
 
   std::shared_ptr<const D3D11QuadShaderCode> D3D11QuadSubdivision::retainAnalysisCode(
           const void* bytecode, size_t size) {
-    return m_analyzeFull && m_analysis ? m_analysis->retainCode(bytecode, size) : nullptr;
+    return m_analyze && m_analysis ? m_analysis->retainCode(bytecode, size) : nullptr;
   }
 
 
@@ -1445,7 +1446,7 @@ namespace dxvk {
       ib ? ib->GetCookie() : 0, ib ? ib->m_quadRevision.load(std::memory_order_relaxed) : 0,
       pack(draw.first, draw.count), pack(uint32_t(draw.baseVertex), draw.indexOffset),
       pack(draw.vertexOffset, draw.stride), pack(draw.indexSize, draw.strip | (topologyTag << 1) | (verified << 8)), m_liveProfileRevision,
-      pack(shaders[0].dword(0), shaders[1].dword(0)), m_bufferEpoch.load(std::memory_order_relaxed),
+      pack(shaders[0].dword(0), shaders[1].dword(0)), m_bufferEpoch->load(std::memory_order_relaxed),
       pack(shaders[0].dword(1), shaders[1].dword(1)) };
 
     if (vb.m_quadDataExternal.load(std::memory_order_relaxed)
@@ -1543,7 +1544,8 @@ namespace dxvk {
       && (sample.strip || std::binary_search(m_hiddenDrawCounts.begin(), m_hiddenDrawCounts.end(), sample.maxTriangleCount()));
     bool checkVerified = sample.topologyTag() && !(m_distance && isTrianglePatchDraw(state)) && m_hasStagedTargets
       && m_reportedStagedTargets.size() < MaxReportedPairs;
-    bool analyze = m_analyze && (primitive || m_analyzeFull);
+    bool full = m_analyzeFull.load(std::memory_order_relaxed);
+    bool analyze = m_analyze && (primitive || full);
     if (!checkHidden && !checkVerified && !analyze)
       return false;
 
@@ -1573,7 +1575,7 @@ namespace dxvk {
 
     sample.first = draw.firstIndex;
     sample.baseVertex = draw.vertexOffset;
-    sample.primitivesOnly = !m_analyzeFull;
+    sample.primitivesOnly = !full;
     sample.vertexOffset = vb.offset + position.offset;
     sample.stride = vb.stride;
     if (indexed) {
@@ -1649,7 +1651,7 @@ namespace dxvk {
     }
     PlaneKey key = { vb.buffer->GetCookie(), indexed ? ib.buffer->GetCookie() : 0,
       pack(draw.firstIndex, draw.indexCount), pack(uint32_t(draw.vertexOffset), indexed ? ib.offset : 0),
-      pack(vb.offset, vb.stride), pack(position.offset, uint32_t(topology) | (uint32_t(sample.geometryStage) << 8)),
+      pack(vb.offset, vb.stride), pack(position.offset, uint32_t(topology) | (uint32_t(sample.geometryStage) << 8) | (uint32_t(full) << 9)),
       pack(state.vs->quadDigest.dword(0), state.ps->quadDigest.dword(0)), basis };
 
     uint64_t hash = 0;
@@ -2214,7 +2216,7 @@ namespace dxvk {
                 job.draw.vertices = stageVertices(*vb.buffer.ptr(), vb.offset, vb.stride, *range, pending);
               readable = bool(job.draw.vertices.bytes);
             }
-            key.readbackEpoch = m_bufferEpoch.load(std::memory_order_relaxed);
+            key.readbackEpoch = m_bufferEpoch->load(std::memory_order_relaxed);
           }
 
           if (pending)

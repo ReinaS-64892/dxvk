@@ -129,7 +129,8 @@ namespace dxvk {
     stream.read(bytes.data(), bytes.size());
     if (!stream.eof() || stream.bad() || !stream.gcount())
       return {};
-    return std::string(bytes.data(), stream.gcount());
+    std::string control(bytes.data(), stream.gcount());
+    return control.compare(0, 6, "RSQS2 ") == 0 ? control : std::string();
   }
 
 
@@ -139,7 +140,7 @@ namespace dxvk {
      || options.quadSubdivisionDistance || options.quadSubdivisionAnalyze
      || !options.quadSubdivisionAnalysisPath.empty()) {
       auto current = GetQuadSubdivision();
-      next = std::make_shared<D3D11QuadSubdivision>(options, current ? current->activationId() : 0);
+      next = std::make_shared<D3D11QuadSubdivision>(options, current.get());
       if (!next->enabled())
         next.reset();
     }
@@ -165,26 +166,65 @@ namespace dxvk {
 
     D3D11Options options(Config{});
     options.quadSubdivisionAnalysisPath.clear();
+    options.quadSubdivisionAnalyze = m_d3d11Options.quadSubdivisionAnalyze;
+    options.quadSubdivisionAnalyzeFull = m_d3d11Options.quadSubdivisionAnalyzeFull;
+
     std::istringstream stream(control);
     std::string protocol, session, extra;
-    unsigned enabled = 0, analyze = 0, distance = 0;
-    if (stream >> protocol >> enabled >> analyze >> distance >> session
-     && protocol == "RSQS1" && enabled == 1 && analyze <= 2 && distance <= 1
+    unsigned mode = 0, distance = 0;
+    if (stream >> protocol >> mode >> distance >> session
+     && protocol == "RSQS2" && (mode == 1 || mode == 2) && distance <= 1
      && !(stream >> extra) && session.rfind("session-", 0) == 0 && session.size() > 8
      && session.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == std::string::npos) {
       options.quadSubdivisionManaged = true;
-      options.quadSubdivisionAnalysisPath = quadIpcPath() + "/" + session;
-      options.quadSubdivisionAnalyze = analyze != 0;
-      options.quadSubdivisionAnalyzeFull = analyze == 2;
+      options.quadSubdivisionAnalyzeFull = options.quadSubdivisionAnalyze && mode == 2;
       options.quadSubdivisionDistance = distance != 0;
+      if (options.quadSubdivisionAnalyze || options.quadSubdivisionDistance)
+        options.quadSubdivisionAnalysisPath = quadIpcPath() + "/" + session;
+
+      if (session == m_quadIpcSession && options.quadSubdivisionDistance == m_quadIpcDistance) {
+        if (auto subdivision = GetQuadSubdivision())
+          subdivision->setFullAnalysis(options.quadSubdivisionAnalyzeFull);
+        return;
+      }
+    } else {
+      session.clear();
+      // Standalone analysis can continue while the Manager is disconnected.
+      options.quadSubdivisionAnalysisPath = m_d3d11Options.quadSubdivisionAnalysisPath;
     }
 
     SetQuadSubdivision(options);
+    m_quadIpcSession = std::move(session);
+    m_quadIpcDistance = options.quadSubdivisionDistance;
+  }
+
+
+  void D3D11Device::WriteQuadAnalysisStatus() const {
+    if (m_quadIpcSession.empty())
+      return;
+
+    auto subdivision = GetQuadSubdivision();
+    unsigned mode = subdivision ? subdivision->analysisMode() : 0u;
+    auto path = std::filesystem::path(str::topath(quadIpcPath().c_str()))
+      / m_quadIpcSession / "analysis-status";
+    auto temp = path;
+    temp += str::format(".", reinterpret_cast<uintptr_t>(this), ".",
+      std::chrono::steady_clock::now().time_since_epoch().count(), ".tmp");
+    std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
+    stream << "RSQS2 " << mode << '\n';
+    stream.close();
+    std::error_code error;
+    if (stream)
+      std::filesystem::rename(temp, path, error);
+    if (!stream || error)
+      std::filesystem::remove(temp, error);
   }
 
 
   void D3D11Device::RunQuadIpc(std::string lastControl) {
     bool managed = !lastControl.empty();
+    using namespace std::chrono_literals;
+    auto nextStatus = std::chrono::steady_clock::time_point();
     std::unique_lock lock(m_quadIpcMutex);
     while (!m_quadIpcWake.wait_for(lock, std::chrono::milliseconds(100), [&] { return m_quadIpcStop; })) {
       lock.unlock();
@@ -194,6 +234,12 @@ namespace dxvk {
           managed |= !control.empty();
           ApplyQuadControl(control, managed);
           lastControl = std::move(control);
+          nextStatus = {};
+        }
+        auto now = std::chrono::steady_clock::now();
+        if (now >= nextStatus) {
+          WriteQuadAnalysisStatus();
+          nextStatus = now + 1s;
         }
       } catch (const std::exception& error) {
         Logger::warn(str::format("D3D11 quad IPC: ", error.what()));

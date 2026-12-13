@@ -42,10 +42,12 @@ namespace dxvk {
       bool reported = false;
     };
 
-    explicit D3D11QuadAnalysis(std::string path, bool verifiedOnly = false, bool managed = false);
+    D3D11QuadAnalysis(std::string path, bool verifiedOnly, bool managed,
+                       std::shared_ptr<std::atomic<size_t>> codeBudget);
     ~D3D11QuadAnalysis();
 
     Code retainCode(const void* bytecode, size_t size);
+    const auto& codeBudget() const { return m_budget; }
 
     // Callers on the immediate context are serialized. No worker lock is
     // required to look up candidates or decide when to collect a sample.
@@ -83,7 +85,7 @@ namespace dxvk {
     std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;
     std::atomic<uint64_t> m_profileRevision = { 0 };
     bool m_directoryError = false;
-    std::shared_ptr<std::atomic<size_t>> m_budget = std::make_shared<std::atomic<size_t>>(0u);
+    std::shared_ptr<std::atomic<size_t>> m_budget;
     std::vector<std::shared_ptr<Candidate>> m_candidates;
     std::chrono::steady_clock::time_point m_nextSample = { };
     std::vector<VertexResult> m_vertexResults;

@@ -77,6 +77,14 @@ namespace dxvk {
     if (analysis.empty())
       analysis = config.getOption<bool>("d3d11.quadSubdivisionAnalyzePlanes", false) ? "full" : "off";
 
+    auto analysisOverride = env::getEnvVar("DXVK_QS_ANALYSIS");
+    if (analysisOverride == "0")
+      analysis = "off";
+    else if (analysisOverride == "1" && analysis != "full" && analysis != "true")
+      analysis = "primitive";
+    else if (!analysisOverride.empty() && analysisOverride != "1")
+      Logger::warn("D3D11: DXVK_QS_ANALYSIS expects 0 or 1");
+
     this->quadSubdivisionAnalyzeFull = analysis == "full" || analysis == "true";
     this->quadSubdivisionAnalyze = this->quadSubdivisionAnalyzeFull || analysis == "primitive";
     if (!this->quadSubdivisionAnalyze && analysis != "off" && analysis != "false")
