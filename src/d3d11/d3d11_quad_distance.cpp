@@ -82,14 +82,14 @@ namespace dxvk {
       return result;
     }
 
-    bool needsSplit(const Point& a, const Point& b) {
+    bool needsSplit(const Point& a, const Point& b, double squared, double detailMultiplier) {
+      double nearLimit = NearEdgeLimit / detailMultiplier;
+      if (squared <= nearLimit * nearLimit)
+        return false;
+
       const auto& start = std::min(a, b);
       const auto& end = std::max(a, b);
       auto delta = subtract(end, start);
-      double squared = dot(delta, delta);
-
-      if (squared <= NearEdgeLimit * NearEdgeLimit)
-        return false;
 
       double t = std::clamp(-dot(start, delta) / squared, 0.0, 1.0);
       Point closest = { start[0] + t * delta[0], start[1] + t * delta[1], start[2] + t * delta[2] };
@@ -103,6 +103,7 @@ namespace dxvk {
         boundary *= 10.0;
       }
 
+      limit /= detailMultiplier;
       return squared > limit * limit;
     }
 
@@ -252,7 +253,8 @@ namespace dxvk {
           const auto& b = triangle[(j + 1) % 3].position;
           auto delta = subtract(b, a);
           double squared = dot(delta, delta);
-          if (std::isfinite(squared) && squared > longestSquared && needsSplit(a, b)) {
+          if (std::isfinite(squared) && squared > longestSquared
+           && needsSplit(a, b, squared, space.detailMultiplier)) {
             longest = j;
             longestSquared = squared;
           }

@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 #include <map>
 
 #include "../src/d3d11/d3d11_quad_distance.h"
@@ -14,13 +15,15 @@ using Point = std::array<float, 3>;
 using Component = D3D11QuadDistanceGeometry::Component;
 
 static void testDistance() {
-  for (const auto [origin, extent, limit] : { std::array{ 0.f, 64.f, 10.f },
-       std::array{ 550.f, 256.f, 100.f },
-       std::array{ 7000.f, 1300.f, 1000.f }, std::array{ 70000.f, 13000.f, 10000.f } }) {
+  for (const auto [origin, extent, multiplier, limit] : { std::array{ 0.f, 64.f, 1.f, 10.f },
+       std::array{ 0.f, 64.f, 5.f, 2.f }, std::array{ 550.f, 256.f, 1.f, 100.f },
+       std::array{ 550.f, 256.f, 5.f, 20.f }, std::array{ 550.f, 256.f, 10.f, 10.f },
+       std::array{ 550.f, 256.f, 0.5f, 200.f },
+       std::array{ 7000.f, 1300.f, 1.f, 1000.f }, std::array{ 70000.f, 13000.f, 1.f, 10000.f } }) {
     D3D11QuadDistanceGeometry geometry;
     const D3D11QuadDistanceSpace space = { std::array<float, 16> {
       1,0,0,0, 0,1,0,0, 0,0,1,0, origin,0,0,1,
-    } };
+    }, false, multiplier };
     geometry.positions = { Point{0,0,0}, Point{extent,0,0}, Point{0,0,extent} };
     geometry.stride = sizeof(Point);
     geometry.fields = { { 0, sizeof(Point), Component::Float32 } };
@@ -238,6 +241,13 @@ static void testProfileMoves() {
 
   std::filesystem::rename(excluded, file);
   assert(directory.read(error) == empty);
+
+  D3D11QuadProfileDirectory managed(root, true);
+  std::ofstream(root / "profiles", std::ios::binary) << "D5\x1e";
+  auto detailed = managed.read(error, true);
+  assert(detailed && detailed->detailMultiplier == 5.0 && !(detailed == empty));
+  std::ofstream(root / "profiles", std::ios::binary) << "D0\x1e";
+  assert(managed.read(error) == empty);
   std::filesystem::remove_all(root);
 }
 

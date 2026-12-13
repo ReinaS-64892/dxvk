@@ -440,10 +440,12 @@ namespace dxvk {
       constexpr size_t TriangleVertices = 3;
       D3D11QuadDistanceMesh result;
       bool manualInputTooFine = false;
+      bool budgeted = space.detailMultiplier > 1.0 || space.usesModelOrigin()
+        || (entry.key && !entry.key->streams.empty());
       bool complete = subdivideQuadByDistance(geometry, space, [&] (const D3D11QuadDistanceMesh& part) {
         if (stopping || result.indices.size() + part.indices.size() > UINT32_MAX)
           return false;
-        if ((space.usesModelOrigin() || (entry.key && !entry.key->streams.empty())) && result.vertices.size() + part.vertices.size()
+        if (budgeted && result.vertices.size() + part.vertices.size()
          + (result.indices.size() + part.indices.size()) * sizeof(uint32_t) > LargeMeshBudget) {
           if (manual) {
             Logger::warn(str::format("D3D11 quad distance: manual subdivision input too fine for the mesh budget",
@@ -1351,7 +1353,8 @@ namespace dxvk {
   void D3D11QuadSubdivision::refreshLiveProfiles() {
     if (m_liveDirectories && m_analysis) {
       if (auto profiles = m_analysis->liveProfiles(&m_liveProfileRevision)) {
-        if (!m_liveProfiles || m_liveProfiles->verified != profiles->verified) {
+        bool verifiedChanged = !m_liveProfiles || m_liveProfiles->verified != profiles->verified;
+        if (verifiedChanged) {
           m_planarDrawCounts.clear();
           m_trianglePatchDrawCounts.clear();
           m_hasStagedTargets = false;
@@ -1366,9 +1369,11 @@ namespace dxvk {
           }
           std::sort(m_planarDrawCounts.begin(), m_planarDrawCounts.end());
           std::sort(m_trianglePatchDrawCounts.begin(), m_trianglePatchDrawCounts.end());
+          m_reportedStagedTargets.clear();
+        }
+        if (verifiedChanged || m_liveProfiles->detailMultiplier != profiles->detailMultiplier) {
           m_reportedDistancePairs.clear();
           m_reportedDistanceSkips.clear();
-          m_reportedStagedTargets.clear();
         }
         m_liveProfiles = std::move(profiles);
         m_hiddenDrawCounts.clear();
@@ -2131,6 +2136,8 @@ namespace dxvk {
 
     if (m_distance) {
       D3D11QuadDistanceSpace space = { matrix && isAffineModel(*matrix) ? matrix : std::nullopt };
+      if (m_liveProfiles)
+        space.detailMultiplier = m_liveProfiles->detailMultiplier;
 
       bool allowWorldOrigin = space.local() || planar || scale >= 100;
       if (!allowWorldOrigin && !mayForceModelOrigin) {

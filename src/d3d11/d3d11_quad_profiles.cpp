@@ -218,7 +218,8 @@ namespace dxvk {
   }
 
   bool D3D11QuadLiveProfiles::operator==(const D3D11QuadLiveProfiles& other) const {
-    return verified == other.verified && hidden == other.hidden && hiddenPlanes == other.hiddenPlanes;
+    return verified == other.verified && hidden == other.hidden && hiddenPlanes == other.hiddenPlanes
+        && detailMultiplier == other.detailMultiplier;
   }
 
   bool parseQuadPair(std::string_view text, D3D11QuadPair& pair) {
@@ -274,6 +275,11 @@ namespace dxvk {
           readProfileContents(record.substr(1), Role::Verified, result);
         else if (record.front() == 'H' && !verifiedOnly)
           readProfileContents(record.substr(1), Role::Hidden, result);
+        else if (record.front() == 'D') {
+          double multiplier = parseSize(record.substr(1));
+          if (multiplier >= 0.01 && multiplier <= 100.0)
+            result.detailMultiplier = multiplier;
+        }
       }
       return result;
     }
