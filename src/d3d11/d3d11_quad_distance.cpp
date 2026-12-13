@@ -75,7 +75,7 @@ namespace dxvk {
       const auto& model = *space.model;
       Point result = { };
       for (uint32_t i = 0; i < 3; i++) {
-        result[i] = model[12 + i];
+        result[i] = space.forceModelOrigin ? 0.0 : model[12 + i];
         for (uint32_t j = 0; j < 3; j++)
           result[i] += double(p[j]) * model[4 * j + i];
       }
@@ -207,7 +207,12 @@ namespace dxvk {
     size_t count = geometry.positions.size() / 3;
     if (!geometry.selectedTriangles.empty() && geometry.selectedTriangles.size() != count)
       return false;
-    double localScale = space.local() ? localDistanceScale(geometry) : 1.0;
+    // An explicit size replaces the model's linear scale. Without one,
+    // keep the actual linear transform when it is known.
+    auto metricSpace = space;
+    if (space.usesModelOrigin() && geometry.manualWorldSize > 0.0)
+      metricSpace.model.reset();
+    double localScale = metricSpace.local() ? localDistanceScale(geometry) : 1.0;
     if (!std::isfinite(localScale) || localScale <= 0.0)
       return false;
 
@@ -230,7 +235,7 @@ namespace dxvk {
       const auto* positions = geometry.positions.data() + base;
       Triangle original = { };
       for (uint32_t j = 0; j < 3; j++) {
-        original[j].position = distancePosition(positions[j], space, localScale);
+        original[j].position = distancePosition(positions[j], metricSpace, localScale);
         if (!std::isfinite(dot(original[j].position, original[j].position)))
           return false;
         original[j].weights[j] = 1.0;

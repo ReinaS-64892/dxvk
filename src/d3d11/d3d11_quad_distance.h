@@ -12,13 +12,18 @@ namespace dxvk {
 
   struct D3D11QuadDistanceSpace {
     std::optional<std::array<float, 16>> model;
+    bool forceModelOrigin = false;
 
     bool local() const {
       return !model;
     }
 
+    bool usesModelOrigin() const {
+      return !model || forceModelOrigin;
+    }
+
     bool operator==(const D3D11QuadDistanceSpace& other) const {
-      return model == other.model;
+      return model == other.model && forceModelOrigin == other.forceModelOrigin;
     }
   };
 

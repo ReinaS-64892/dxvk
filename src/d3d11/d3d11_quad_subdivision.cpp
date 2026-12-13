@@ -140,6 +140,7 @@ namespace dxvk {
       D3D11QuadPlaneDraw draw;
       std::shared_ptr<const D3D11QuadLiveProfiles> profiles;
       std::vector<D3D11QuadPlaneDraw::Snapshot> streams;
+      bool allowWorldOrigin = true;
     };
 
     struct Entry {
@@ -325,7 +326,7 @@ namespace dxvk {
       }
     }
 
-    bool loadPlanar(const Entry& entry, D3D11QuadDistanceGeometry& geometry) const {
+    bool loadPlanar(const Entry& entry, D3D11QuadDistanceGeometry& geometry, Space& space) const {
       const auto& draw = entry.source.draw;
       const uint8_t* indices = nullptr;
       if (draw.indexSize) {
@@ -378,11 +379,15 @@ namespace dxvk {
         if (approval.shaders != entry.key->shaders || approval.topologyTag != topologyTag || approval.geometry != hash
          || approval.triangles != geometry.positions.size() / 3)
           continue;
-        if (!report || (entry.space.local() && report->manualWorldSize == 0.0 && approval.manualWorldSize > 0.0))
+        if (!report || (approval.forceModelOrigin && !report->forceModelOrigin)
+         || (approval.forceModelOrigin == report->forceModelOrigin
+          && (entry.space.local() || approval.forceModelOrigin)
+          && report->manualWorldSize == 0.0 && approval.manualWorldSize > 0.0))
           report = &approval;
       }
-      if (!report)
+      if (!report || (!entry.source.allowWorldOrigin && !report->forceModelOrigin))
         return false;
+      space.forceModelOrigin = report->forceModelOrigin;
       geometry.manualWorldSize = report->manualWorldSize;
       if (report->planarTriangles != report->triangles) {
         geometry.selectedTriangles = selectQuadPlaneTriangles(geometry.positions,
@@ -414,6 +419,7 @@ namespace dxvk {
 
     Mesh build(const Entry& entry) const {
       const auto& quad = entry.quad;
+      auto space = entry.space;
       D3D11QuadDistanceGeometry geometry;
       geometry.stride = quad.stride;
       for (const auto& attr : quad.attributes) {
@@ -424,20 +430,20 @@ namespace dxvk {
         const auto& fields = entry.key->fields;
         if (fields.count)
           geometry.fields.assign(fields.fields.begin(), fields.fields.begin() + fields.count);
-        if (!loadPlanar(entry, geometry))
+        if (!loadPlanar(entry, geometry, space))
           return { };
       } else {
         loadQuad(quad, geometry);
       }
 
-      bool manual = entry.space.local() && geometry.manualWorldSize > 0.0;
+      bool manual = space.usesModelOrigin() && geometry.manualWorldSize > 0.0;
       constexpr size_t TriangleVertices = 3;
       D3D11QuadDistanceMesh result;
       bool manualInputTooFine = false;
-      bool complete = subdivideQuadByDistance(geometry, entry.space, [&] (const D3D11QuadDistanceMesh& part) {
+      bool complete = subdivideQuadByDistance(geometry, space, [&] (const D3D11QuadDistanceMesh& part) {
         if (stopping || result.indices.size() + part.indices.size() > UINT32_MAX)
           return false;
-        if ((entry.space.local() || (entry.key && !entry.key->streams.empty())) && result.vertices.size() + part.vertices.size()
+        if ((space.usesModelOrigin() || (entry.key && !entry.key->streams.empty())) && result.vertices.size() + part.vertices.size()
          + (result.indices.size() + part.indices.size()) * sizeof(uint32_t) > LargeMeshBudget) {
           if (manual) {
             Logger::warn(str::format("D3D11 quad distance: manual subdivision input too fine for the mesh budget",
@@ -524,11 +530,10 @@ namespace dxvk {
       device->waitForResource(*indices, DxvkAccess::Write);
       Logger::info(str::format("D3D11 quad distance: prepared ", result.indices.size() / 3,
         entry.source.draw.patchPoints ? " three-control-point patches" : " triangles",
-        entry.space.local() && geometry.manualWorldSize > 0.0
-          ? str::format(", manual world size ", geometry.manualWorldSize, " m")
+        manual ? str::format(", manual world size ", geometry.manualWorldSize, " m")
           : ""));
       return { DxvkBufferSlice(std::move(vertices)), DxvkBufferSlice(std::move(indices)),
-               VK_INDEX_TYPE_UINT32, uint32_t(result.indices.size()), 0u, std::move(streams) };
+               VK_INDEX_TYPE_UINT32, uint32_t(result.indices.size()), 0u, std::move(streams), false, space.usesModelOrigin() };
     }
   };
 
@@ -1791,6 +1796,10 @@ namespace dxvk {
       && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& report) {
            return (trianglePatch || !report.quad) && matchesDraw(report);
          });
+    bool mayForceModelOrigin = approved && m_distance
+      && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& report) {
+           return report.forceModelOrigin && matchesDraw(report);
+         });
     bool manual = approved && m_distance
       && std::any_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& report) {
            return report.manualWorldSize > 0.0 && matchesDraw(report);
@@ -2032,7 +2041,7 @@ namespace dxvk {
         uint64_t(offset) + (uint64_t(range.second) + 1u) * stride, readbacks, pending);
     };
 
-    bool buffered = planar || flexible || manual;
+    bool buffered = planar || flexible || manual || mayForceModelOrigin;
     if (!buffered) {
       auto vertices = known(*vb.buffer.ptr());
       auto indices = indexed ? known(*ib.buffer.ptr()) : BufferData();
@@ -2123,10 +2132,17 @@ namespace dxvk {
     if (m_distance) {
       D3D11QuadDistanceSpace space = { matrix && isAffineModel(*matrix) ? matrix : std::nullopt };
 
-      if (!space.local() && !planar && scale < 100) {
+      bool allowWorldOrigin = space.local() || planar || scale >= 100;
+      if (!allowWorldOrigin && !mayForceModelOrigin) {
         count(&Counters::belowThreshold);
         return { };
       }
+
+      if (space.model && mayForceModelOrigin
+       && std::none_of(m_liveProfiles->verified.begin(), m_liveProfiles->verified.end(), [&] (const auto& report) {
+            return !report.forceModelOrigin && matchesDraw(report);
+          }))
+        std::fill_n(space.model->begin() + 12, 3, 0.0f);
 
       Mesh mesh;
       bool evaluated = false;
@@ -2147,7 +2163,7 @@ namespace dxvk {
           draw.firstIndex, draw.indexCount, uint32_t(draw.vertexOffset), vb.offset,
           (uint64_t(indexSize | (strip ? 8u : 0u) | (uint32_t(source.patchPoints) << 4)) << 32) | source.indexOffset,
           m_liveProfileRevision }, pair, fields, std::nullopt, std::move(streams) };
-        DistanceWorker::PlanarSource job = { std::move(source), m_liveProfiles, { } };
+        DistanceWorker::PlanarSource job = { std::move(source), m_liveProfiles, { }, allowWorldOrigin };
         job.streams.reserve(key.streams.size());
         for (const auto& stream : key.streams)
           job.streams.push_back(snapshot(*ia.vertexBuffers[stream.slot].buffer.ptr()));
@@ -2227,12 +2243,14 @@ namespace dxvk {
       if (mesh.indexCount) {
         count(&Counters::replaced);
         mesh.slot = vertexBinding;
+        auto reported = std::pair { pair, mesh.modelOrigin };
         if (m_reportedDistancePairs.size() < MaxReportedPairs
-         && std::find(m_reportedDistancePairs.begin(), m_reportedDistancePairs.end(), pair) == m_reportedDistancePairs.end()) {
-          m_reportedDistancePairs.push_back(pair);
+         && std::find(m_reportedDistancePairs.begin(), m_reportedDistancePairs.end(), reported) == m_reportedDistancePairs.end()) {
+          m_reportedDistancePairs.push_back(reported);
           Logger::info(str::format("D3D11 quad distance: using ", mesh.indexCount / 3,
             trianglePatch ? " three-control-point patches, VS " : " triangles, VS ", vs.toString(),
-            ", PS ", ps.toString(), space.local() ? ", local-coordinate subdivision (model origin)" : ", world-origin subdivision",
+            ", PS ", ps.toString(), space.local() ? ", local-coordinate subdivision (model origin)"
+              : mesh.modelOrigin ? ", model-origin subdivision (manual override)" : ", world-origin subdivision",
             mesh.streams ? str::format(", vertex streams ", mesh.streams->size()) : "",
             unboundSlots || constantSlots ? str::format(", kept ", unboundSlots, " unbound and ",
               constantSlots, " zero-stride vertex slots") : ""));

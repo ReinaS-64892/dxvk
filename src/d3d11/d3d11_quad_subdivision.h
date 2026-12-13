@@ -51,6 +51,7 @@ namespace dxvk {
       uint32_t slot = 0;
       std::shared_ptr<const std::vector<VertexStream>> streams = nullptr;
       bool manualInputTooFine = false;
+      bool modelOrigin = false;
     };
 
     struct DrawResult {
@@ -210,7 +211,7 @@ namespace dxvk {
     std::chrono::steady_clock::time_point m_nextCapture = { };
     uint32_t m_captureDevice = 0;
     uint64_t m_captureSamples = 0;
-    std::vector<D3D11QuadPair> m_reportedDistancePairs;
+    std::vector<std::pair<D3D11QuadPair, bool>> m_reportedDistancePairs;
     std::vector<std::pair<D3D11QuadPair, std::string_view>> m_reportedDistanceSkips;
     std::unique_ptr<D3D11QuadAnalysis> m_analysis;
     std::shared_ptr<const D3D11QuadLiveProfiles> m_liveProfiles;

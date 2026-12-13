@@ -25,6 +25,7 @@ namespace dxvk {
     bool hasModel = true;
     double manualWorldSize = 0.0;
     uint8_t topologyTag = 0;
+    bool forceModelOrigin = false;
 
     bool operator==(const D3D11QuadProfile& other) const;
   };

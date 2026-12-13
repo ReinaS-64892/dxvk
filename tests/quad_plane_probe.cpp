@@ -189,11 +189,11 @@ static void checkSuggestion(const D3D11QuadPlaneMeasurement& plane) {
   std::filesystem::rename(unity, approved / unity.filename());
   {
     std::ofstream manual(approved / unity.filename(), std::ios::app);
-    manual << "# Manual world size (m): 1500\n# Manual split size (m): 25\n";
+    manual << "# Manual world size (m): 1500\n# Manual split size (m): 25\n# Use model origin: true\n";
   }
   live = profiles.read(error);
   assert(live && std::any_of(live->verified.begin(), live->verified.end(), [] (const auto& item) {
-    return item.triangles == 200 && !item.hasModel && item.manualWorldSize == 1500;
+    return item.triangles == 200 && !item.hasModel && item.manualWorldSize == 1500 && item.forceModelOrigin;
   }));
 
   std::filesystem::remove_all(root);

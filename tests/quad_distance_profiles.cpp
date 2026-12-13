@@ -106,6 +106,40 @@ static void testLocalOriginAndManualSize() {
 }
 
 
+static void testManualModelOriginWithKnownWorldTransform() {
+  D3D11QuadDistanceGeometry geometry;
+  geometry.positions = { Point{0,0,0}, Point{2,0,0}, Point{0,0,2} };
+  geometry.stride = sizeof(Point);
+  geometry.vertices.resize(geometry.positions.size() * sizeof(Point));
+  std::memcpy(geometry.vertices.data(), geometry.positions.data(), geometry.vertices.size());
+
+  D3D11QuadDistanceSpace space = { std::array<float, 16> {
+    64,0,0,0, 0,64,0,0, 0,0,64,0, 20000,0,0,1,
+  } };
+  auto count = [&] {
+    size_t result = 0;
+    subdivideQuadByDistance(geometry, space, [&] (const D3D11QuadDistanceMesh& mesh) {
+      result += mesh.indices.size() / 3;
+      return true;
+    });
+    return result;
+  };
+
+  assert(count() == 0);
+  space.forceModelOrigin = true;
+  auto actualScale = count();
+  assert(actualScale > 1);
+  (*space.model)[12] = -20000;
+  assert(count() == actualScale);
+
+  geometry.manualWorldSize = 40;
+  auto manualScale = count();
+  assert(manualScale > 1 && manualScale < actualScale);
+  space.model.reset();
+  assert(count() == manualScale);
+}
+
+
 static void testPackedVertexAttributes() {
   struct Vertex {
     Point position;
@@ -211,6 +245,7 @@ int main() {
   testDistance();
   testSharedDiagonal();
   testLocalOriginAndManualSize();
+  testManualModelOriginWithKnownWorldTransform();
   testPackedVertexAttributes();
   testProfileMoves();
 }
