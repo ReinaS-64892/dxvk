@@ -884,8 +884,7 @@ namespace dxvk {
     }
     if (!m_directoryError)
       Logger::info(str::format("D3D11 quad analysis: profiles reloaded, verified ", next->verified.size(),
-        ", hidden ", next->hidden.size(), ", hidden plane reports ", next->hiddenPlanes.size(),
-        ", subdivision detail multiplier ", next->detailMultiplier));
+        ", hidden ", next->hidden.size(), ", hidden plane reports ", next->hiddenPlanes.size()));
   }
 
 }

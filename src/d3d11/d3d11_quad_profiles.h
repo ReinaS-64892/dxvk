@@ -26,6 +26,7 @@ namespace dxvk {
     double manualWorldSize = 0.0;
     uint8_t topologyTag = 0;
     bool forceModelOrigin = false;
+    double detailMultiplier = 1.0;
 
     bool operator==(const D3D11QuadProfile& other) const;
   };
@@ -47,7 +48,6 @@ namespace dxvk {
     std::vector<D3D11QuadProfile> verified;
     std::vector<D3D11QuadPair> hidden;
     std::vector<HiddenPlane> hiddenPlanes;
-    double detailMultiplier = 1.0;
 
     bool operator==(const D3D11QuadLiveProfiles& other) const;
   };

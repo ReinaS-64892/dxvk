@@ -98,6 +98,7 @@ namespace dxvk {
       uint32_t topologyTag = 0;
       double manualWorldSize = 0;
       bool forceModelOrigin = false;
+      double detailMultiplier = 1.0;
       std::optional<Sha1Hash> vs, ps, geometry;
       std::optional<std::pair<uint32_t, uint32_t>> model;
       while (!lines.empty()) {
@@ -133,6 +134,10 @@ namespace dxvk {
           manualWorldSize = parseSize(line);
         else if (field == "# Use model origin")
           forceModelOrigin = trim(line) == "true";
+        else if (field == "# Subdivision detail multiplier") {
+          double value = parseSize(line);
+          detailMultiplier = value >= 0.01 && value <= 100.0 ? value : 1.0;
+        }
         else if (field == "# Input topology tag") {
           if (!parseUint(trim(line), topologyTag) || topologyTag > 98)
             return;
@@ -168,7 +173,7 @@ namespace dxvk {
         addUnique(profiles.hiddenPlanes, { { *vs, *ps }, *geometry, triangles ? triangles : 2u, quad, uint8_t(topologyTag) });
       else if (role == Role::Verified && triangles)
         addUnique(profiles.verified, { { *vs, *ps }, *geometry, model ? model->first : 0u, model ? model->second : 0u,
-          triangles, quad, planarTriangles, bool(model), manualWorldSize, uint8_t(topologyTag), forceModelOrigin });
+          triangles, quad, planarTriangles, bool(model), manualWorldSize, uint8_t(topologyTag), forceModelOrigin, detailMultiplier });
     }
 
     void readProfileFile(const std::filesystem::path& path, Role role, D3D11QuadLiveProfiles& profiles) {
@@ -214,12 +219,11 @@ namespace dxvk {
         && triangles == other.triangles && quad == other.quad
         && planarTriangles == other.planarTriangles && hasModel == other.hasModel
         && manualWorldSize == other.manualWorldSize && forceModelOrigin == other.forceModelOrigin
-        && topologyTag == other.topologyTag;
+        && topologyTag == other.topologyTag && detailMultiplier == other.detailMultiplier;
   }
 
   bool D3D11QuadLiveProfiles::operator==(const D3D11QuadLiveProfiles& other) const {
-    return verified == other.verified && hidden == other.hidden && hiddenPlanes == other.hiddenPlanes
-        && detailMultiplier == other.detailMultiplier;
+    return verified == other.verified && hidden == other.hidden && hiddenPlanes == other.hiddenPlanes;
   }
 
   bool parseQuadPair(std::string_view text, D3D11QuadPair& pair) {
@@ -275,11 +279,6 @@ namespace dxvk {
           readProfileContents(record.substr(1), Role::Verified, result);
         else if (record.front() == 'H' && !verifiedOnly)
           readProfileContents(record.substr(1), Role::Hidden, result);
-        else if (record.front() == 'D') {
-          double multiplier = parseSize(record.substr(1));
-          if (multiplier >= 0.01 && multiplier <= 100.0)
-            result.detailMultiplier = multiplier;
-        }
       }
       return result;
     }

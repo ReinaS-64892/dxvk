@@ -243,11 +243,15 @@ static void testProfileMoves() {
   assert(directory.read(error) == empty);
 
   D3D11QuadProfileDirectory managed(root, true);
-  std::ofstream(root / "profiles", std::ios::binary) << "D5\x1e";
+  std::ifstream stream(file, std::ios::binary);
+  std::string original(std::istreambuf_iterator<char>{stream}, {});
+  std::ofstream(root / "profiles", std::ios::binary)
+    << "D100\x1eV" << original << "\n# Subdivision detail multiplier: 5\n\x1e"
+    << "V" << original << "\n# Subdivision detail multiplier: 0\n\x1e";
   auto detailed = managed.read(error, true);
-  assert(detailed && detailed->detailMultiplier == 5.0 && !(detailed == empty));
-  std::ofstream(root / "profiles", std::ios::binary) << "D0\x1e";
-  assert(managed.read(error) == empty);
+  auto multiplied = profile;
+  multiplied.detailMultiplier = 5.0;
+  assert(detailed && (detailed->verified == std::vector<D3D11QuadProfile>{ multiplied, profile }));
   std::filesystem::remove_all(root);
 }
 

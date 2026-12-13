@@ -388,6 +388,7 @@ namespace dxvk {
       if (!report || (!entry.source.allowWorldOrigin && !report->forceModelOrigin))
         return false;
       space.forceModelOrigin = report->forceModelOrigin;
+      space.detailMultiplier = report->detailMultiplier;
       geometry.manualWorldSize = report->manualWorldSize;
       if (report->planarTriangles != report->triangles) {
         geometry.selectedTriangles = selectQuadPlaneTriangles(geometry.positions,
@@ -533,7 +534,8 @@ namespace dxvk {
       Logger::info(str::format("D3D11 quad distance: prepared ", result.indices.size() / 3,
         entry.source.draw.patchPoints ? " three-control-point patches" : " triangles",
         manual ? str::format(", manual world size ", geometry.manualWorldSize, " m")
-          : ""));
+          : "",
+        space.detailMultiplier != 1.0 ? str::format(", detail multiplier ", space.detailMultiplier) : ""));
       return { DxvkBufferSlice(std::move(vertices)), DxvkBufferSlice(std::move(indices)),
                VK_INDEX_TYPE_UINT32, uint32_t(result.indices.size()), 0u, std::move(streams), false, space.usesModelOrigin() };
     }
@@ -1353,8 +1355,7 @@ namespace dxvk {
   void D3D11QuadSubdivision::refreshLiveProfiles() {
     if (m_liveDirectories && m_analysis) {
       if (auto profiles = m_analysis->liveProfiles(&m_liveProfileRevision)) {
-        bool verifiedChanged = !m_liveProfiles || m_liveProfiles->verified != profiles->verified;
-        if (verifiedChanged) {
+        if (!m_liveProfiles || m_liveProfiles->verified != profiles->verified) {
           m_planarDrawCounts.clear();
           m_trianglePatchDrawCounts.clear();
           m_hasStagedTargets = false;
@@ -1369,11 +1370,9 @@ namespace dxvk {
           }
           std::sort(m_planarDrawCounts.begin(), m_planarDrawCounts.end());
           std::sort(m_trianglePatchDrawCounts.begin(), m_trianglePatchDrawCounts.end());
-          m_reportedStagedTargets.clear();
-        }
-        if (verifiedChanged || m_liveProfiles->detailMultiplier != profiles->detailMultiplier) {
           m_reportedDistancePairs.clear();
           m_reportedDistanceSkips.clear();
+          m_reportedStagedTargets.clear();
         }
         m_liveProfiles = std::move(profiles);
         m_hiddenDrawCounts.clear();
@@ -2047,6 +2046,7 @@ namespace dxvk {
     };
 
     bool buffered = planar || flexible || manual || mayForceModelOrigin;
+    const Profile* quadProfile = nullptr;
     if (!buffered) {
       auto vertices = known(*vb.buffer.ptr());
       auto indices = indexed ? known(*ib.buffer.ptr()) : BufferData();
@@ -2092,10 +2092,12 @@ namespace dxvk {
         std::copy_n(quad.values[quad.corners[i]].begin(), 3, positions[i].begin());
       auto geometry = Sha1Hash::compute(positions.data(), sizeof(positions));
       const auto& reports = m_liveProfiles->verified;
-      if (std::none_of(reports.begin(), reports.end(), [&] (const Profile& report) {
+      auto report = std::find_if(reports.begin(), reports.end(), [&] (const Profile& report) {
             return report.quad && report.geometry == geometry && matchesDraw(report);
-          }))
+          });
+      if (report == reports.end())
         return unsupported(&Counters::profileMismatch, "source geometry hash differs from report");
+      quadProfile = &*report;
     }
 
     bool mappedMatrix = false;
@@ -2136,8 +2138,8 @@ namespace dxvk {
 
     if (m_distance) {
       D3D11QuadDistanceSpace space = { matrix && isAffineModel(*matrix) ? matrix : std::nullopt };
-      if (m_liveProfiles)
-        space.detailMultiplier = m_liveProfiles->detailMultiplier;
+      if (quadProfile)
+        space.detailMultiplier = quadProfile->detailMultiplier;
 
       bool allowWorldOrigin = space.local() || planar || scale >= 100;
       if (!allowWorldOrigin && !mayForceModelOrigin) {
